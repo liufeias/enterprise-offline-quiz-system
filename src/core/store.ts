@@ -3,13 +3,16 @@
  * 文件路径：src/core/store.ts
  * 模块职责：集中式应用状态仓库与自动保存调度中心
  * ----------------------------------------------------------------------------
- * 核心职责：
- * 1. 维护全量题库、当前活动筛选列表、顺序/随机/考试会话模式以及独立的
- *    「做题模式 / 背题模式」视图状态（保证切背题绝不丢失当前题目）。
- * 2. 内置 O(1) 查询集合（wrongSet / favSet），加速大题库筛选与答题卡渲染。
- * 3. 提供带状态回传的自动保存机制（含页面隐藏/关闭前的强制刷盘保护）。
- * 4. 暴露 isEmbeddedLocked 标志：当运行于「带题库独立打包 HTML」时，
- *    从逻辑底层彻底锁死 JSON 导入与二次打包能力。
+ * 核心架构与生产级保证：
+ * 1. 单一可信数据源（Single Source of Truth）：集中托管全量题库、筛选结果序列、
+ *    会话主模式（顺序/随机/模拟考）、独立视图模式（做题/背题）、模拟组卷规则及
+ *    实时考试会话，避免多模块间状态漂移。
+ * 2. 高性能索引结构：内置 O(1) 错题与收藏 Set（wrongSet / favSet），支撑数千题
+ *    规模下的即时筛选、状态切换与答题卡局部增量刷新。
+ * 3. 无感实时自动保存：每次答题、收藏、记笔记、重做或断点变动均立即落盘并回传
+ *    纯文本保存状态，配合顶栏独立状态圆点指示器展示，界面克制清晰。
+ * 4. 纯净独立包运行期锁定：当检测到 window.__EMBEDDED_LOCKED__ === true 且内嵌
+ *    题库有效时，强制置位只读标志 isEmbeddedLocked，从数据层彻底阻断导入与二次打包。
  * ============================================================================
  */
 
@@ -27,49 +30,49 @@ import type {
 } from '../types/quiz';
 import { StorageService } from '../services/storage';
 
-/** 自动保存状态通知回调签名 */
+/** 自动保存状态通知回调类型定义 */
 export type SaveStatusListener = (status: 'saving' | 'saved' | 'error', label: string) => void;
 
 class QuizAppStore {
-  /** 是否为「带内嵌题库的锁定分发版 HTML」（为 true 时禁用导入、合并与再次打包） */
+  /** 是否运行于「带内嵌题库的纯净独立版 HTML」（true 时从底层禁止导入、合并、清空题库与再打包） */
   public readonly isEmbeddedLocked: boolean;
 
-  /** 完整标准化题库数组 */
+  /** 清洗去重后的完整标准化题库数组 */
   public allQuestions: NormalizedQuestion[] = [];
 
-  /** 当前模式与筛选条件下的活动题目序列 */
+  /** 当前会话模式与多维筛选条件下的活动题目序列 */
   public filteredQuestions: NormalizedQuestion[] = [];
 
-  /** 当前展示题目在 filteredQuestions 中的索引 */
+  /** 当前展示题目在 filteredQuestions 中的有效索引 */
   public currentIndex = 0;
 
-  /** 会话主模式：顺序刷题 / 随机刷题 / 模拟考试 */
+  /** 会话主模式：顺序刷题（seq） / 随机刷题（random） / 模拟考试（exam） */
   public sessionMode: SessionMode = 'seq';
 
-  /** 独立视图模式：做题模式（practice）/ 背题模式（recite），切换不改变当前题 */
+  /** 独立视图模式：做题模式（practice） / 背题模式（recite），互相切换绝不改变当前题目 */
   public viewMode: StudyViewMode = 'practice';
 
-  /** 多维度筛选与自由检索范围条件 */
+  /** 左侧多维组合筛选与自由搜索范围条件 */
   public filters: FilterCriteria;
 
-  /** 用户持久化偏好设置 */
+  /** 用户持久化系统偏好设置 */
   public settings: UserSettings;
 
-  /** 用户持久化做题进度 */
+  /** 用户持久化做题进度、错题、收藏、连对与笔记 */
   public userState: UserProgressState;
 
-  /** O(1) 错题与收藏高速索引集合 */
+  /** O(1) 错题本与收藏夹高速查询集合 */
   public wrongSet: Set<string> = new Set();
   public favSet: Set<string> = new Set();
 
-  /** 多选题未提交前的临时勾选集合 */
+  /** 多选题尚未提交前的临时勾选集合 */
   public multiTempSet: Set<string> = new Set();
 
-  /** 当前题目的选项视觉视图缓存（用于乱序选项模式下保持渲染与快捷键映射稳定） */
+  /** 当前题目选项视觉排列缓存（用于选项乱序时保证画面展示与快捷键映射完全一致） */
   public currentOptionView: OptionViewItem[] = [];
   public currentOptionViewQid: string | null = null;
 
-  /** 「答对自动下一题」定时器句柄 */
+  /** 「答对自动跳转下一题」定时任务句柄 */
   public autoJumpTimer: number | null = null;
 
   /** 模拟考试实时会话状态 */
@@ -85,21 +88,23 @@ class QuizAppStore {
     timerHandle: null
   };
 
-  /** 模拟考试组卷配置记忆：按题数 or 按比例 */
+  /** 模拟考试组卷配额方式记忆：按精确题数（count）或按比例权重（ratio） */
   public examAllocMode: ExamAllocMode = 'count';
 
-  /** 模拟考试各题型配置规则记忆映射表 */
+  /** 模拟考试各题型勾选与配额规则记忆映射 */
   public examTypeRules: Record<string, ExamTypeRule> = {};
 
-  /** 延迟刷盘标记与状态监听器 */
+  /** 脏数据标记（用于页面切后台或卸载前的兜底强制刷盘） */
   private dirtyUserState = false;
+
+  /** 顶栏自动保存指示器状态监听器 */
   private saveStatusListener: SaveStatusListener | null = null;
 
   constructor() {
     this.isEmbeddedLocked = Boolean(
       window.__EMBEDDED_LOCKED__ === true &&
-      Array.isArray(window.__EMBEDDED_QUESTIONS__) &&
-      window.__EMBEDDED_QUESTIONS__.length > 0
+        Array.isArray(window.__EMBEDDED_QUESTIONS__) &&
+        window.__EMBEDDED_QUESTIONS__.length > 0
     );
 
     this.settings = StorageService.loadSettings();
@@ -116,14 +121,14 @@ class QuizAppStore {
   }
 
   /**
-   * 注册顶部导航栏「自动保存状态指示器」回调
+   * 绑定顶栏自动保存状态监听回调
    */
   public setSaveStatusListener(listener: SaveStatusListener): void {
     this.saveStatusListener = listener;
   }
 
   /**
-   * 同步数组结构到 O(1) Set 索引
+   * 将持久化数组同步构建为 O(1) 查询 Set
    */
   public syncSetsFromUserState(): void {
     this.wrongSet = new Set(this.userState.wrongIds.map(String));
@@ -131,15 +136,15 @@ class QuizAppStore {
   }
 
   /**
-   * 获取当前正在浏览的题目实体（无题返回 null）
+   * 安全获取当前正在展示的题目对象（空列表或越界时返回 null）
    */
   public getCurrentQuestion(): NormalizedQuestion | null {
     return this.filteredQuestions[this.currentIndex] ?? null;
   }
 
   /**
-   * 自动保存用户做题进度、错题本、收藏与笔记
-   * 说明：每次关键变更立即执行同步写盘并触发 IndexedDB 异步镜像，确保刷新/断电零丢失
+   * 自动持久化用户学习进度（同步写入 localStorage + 异步双写 IndexedDB 镜像）
+   * 说明：配合顶栏独立圆点样式，此处只传递精简纯文本状态标签
    */
   public persistUserState(): void {
     this.userState.wrongIds = Array.from(this.wrongSet);
@@ -147,60 +152,62 @@ class QuizAppStore {
     this.userState.lastModifiedAt = Date.now();
     this.dirtyUserState = true;
 
-    this.saveStatusListener?.('saving', '● 正在自动保存...');
-    const ok = StorageService.saveUserState(this.userState);
-    if (ok) {
+    this.saveStatusListener?.('saving', '保存中');
+    const saved = StorageService.saveUserState(this.userState);
+
+    if (saved) {
       this.dirtyUserState = false;
       const now = new Date();
       const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-      this.saveStatusListener?.('saved', `● 已自动保存 ${timeStr}`);
+      this.saveStatusListener?.('saved', `已保存 ${timeStr}`);
     } else {
-      this.saveStatusListener?.('error', '● 本地存储受限');
+      this.saveStatusListener?.('error', '存储受限');
     }
   }
 
   /**
-   * 在浏览器切换标签页或关闭页面前兜底刷盘
+   * 在浏览器切换标签页、最小化或关闭页面前兜底刷盘，杜绝未落盘数据丢失
    */
   public flushPendingSave(): void {
-    if (this.dirtyUserState) {
-      StorageService.saveUserState(this.userState);
-      this.dirtyUserState = false;
-    }
+    if (!this.dirtyUserState) return;
+    StorageService.saveUserState(this.userState);
+    this.dirtyUserState = false;
   }
 
   /**
-   * 持久化系统偏好设置
+   * 持久化系统偏好设置（主题、字号、自动跳题开关与延迟、搜索范围等）
    */
   public persistSettings(): void {
     StorageService.saveSettings(this.settings);
   }
 
   /**
-   * 统计指定题池内各题型分布数量
+   * 统计指定题池内各题型的数量分布（保持插入顺序）
    */
-  public getQuestionTypeCounts(pool: readonly NormalizedQuestion[] = this.allQuestions): Map<string, number> {
-    const map = new Map<string, number>();
+  public getQuestionTypeCounts(
+    pool: readonly NormalizedQuestion[] = this.allQuestions
+  ): Map<string, number> {
+    const counts = new Map<string, number>();
     for (let i = 0; i < pool.length; i++) {
-      const t = pool[i].qtype;
-      map.set(t, (map.get(t) || 0) + 1);
+      const qtype = pool[i].qtype;
+      counts.set(qtype, (counts.get(qtype) || 0) + 1);
     }
-    return map;
+    return counts;
   }
 
   /**
-   * 统计全库各工种/专业分类分布数量
+   * 统计全库内各工种/专业分类的数量分布
    */
   public getGzCounts(): Map<string, number> {
-    const map = new Map<string, number>();
+    const counts = new Map<string, number>();
     for (let i = 0; i < this.allQuestions.length; i++) {
-      const g = this.allQuestions[i].gz;
-      map.set(g, (map.get(g) || 0) + 1);
+      const gz = this.allQuestions[i].gz;
+      counts.set(gz, (counts.get(gz) || 0) + 1);
     }
-    return map;
+    return counts;
   }
 }
 
-/** 导出全局唯一状态仓库实例 */
+/** 导出全局唯一状态仓库单例 */
 export const store = new QuizAppStore();
 

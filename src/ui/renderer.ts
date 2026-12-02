@@ -1,16 +1,14 @@
 /**
  * ============================================================================
  * 文件路径：src/ui/renderer.ts
- * 模块职责：高性能 DOM 渲染引擎（增量更新 + 精准字段高亮 + 组卷配额实时渲染）
+ * 模块职责：高性能增量 DOM 渲染引擎（全矢量 SVG 图标 + 精准检索高亮 + 组卷配额）
  * ----------------------------------------------------------------------------
- * 性能优化策略：
- * 1. 启动期一次性缓存全部核心 DOM 节点引用，避免每次切题重复执行 getElementById。
- * 2. 答题卡首次生成使用 DocumentFragment 批量挂载，切题/答题/收藏/记笔记时仅对
- *    变更的 1~2 个题号节点执行 O(1) 增量更新（updateCardCell），上千题丝滑零卡顿。
- * 3. 搜索高亮严格遵循用户勾选的「搜索范围」（searchScopes），仅高亮命中的字段，
- *    避免无关区域出现视觉噪声。
- * 4. 严格执行内嵌锁定模式防御：当 store.isEmbeddedLocked === true 时，运行期二次
- *    物理清除所有导入/合并 JSON、打包独立 HTML 与清空本地题库按钮。
+ * 核心优化与视觉规范：
+ * 1. 全站动态生成的图标均由 src/ui/icons.ts 统一提供线性 SVG，彻底移除 Emoji。
+ * 2. 按钮内部采用 <span class="btn-label-desktop"> 包装文案，桌面端展示「图标+文案」，
+ *    手机端通过响应式样式自动收敛为精致单行图标键，绝不换行挤压题干阅读区。
+ * 3. 答题卡使用 DocumentFragment 批量挂载 + 切题/作答 O(1) 单节点增量更新。
+ * 4. 搜索高亮严格受限于用户勾选的「搜索范围」（searchScopes），所搜即所亮。
  * ============================================================================
  */
 
@@ -19,7 +17,8 @@ import type {
   ExamSourceScope,
   NormalizedQuestion,
   OptionViewItem,
-  SearchScopeKey
+  SearchScopeKey,
+  ThemeMode
 } from '../types/quiz';
 import {
   allocateByRatio,
@@ -28,6 +27,7 @@ import {
   highlightText,
   shuffle
 } from '../utils/helpers';
+import { renderIcon, type IconName } from './icons';
 
 /** 模拟考试成绩报告统计入参 */
 export interface ExamReportData {
@@ -42,9 +42,6 @@ export interface ExamReportData {
 
 /**
  * 统一判定某选项逻辑键是否匹配给定答案字符串
- * @param q 题目实体
- * @param optKey 选项真实逻辑键（如 'A' 或 '正确'）
- * @param ansStr 答案字符串（如 'A'、'ACD' 或 '正确'）
  */
 export function isOptionMatched(q: NormalizedQuestion, optKey: string, ansStr: string): boolean {
   if (!ansStr) return false;
@@ -65,6 +62,7 @@ class QuizRenderer {
       'topbarProgressFill',
       'btnImportTop',
       'btnPackTop',
+      'quickThemeIcon',
       'welcomeView',
       'mainView',
       'mobileDock',
@@ -161,7 +159,7 @@ class QuizRenderer {
   }
 
   /**
-   * 将当前偏好设置同步到页面根属性、工具栏开关与设置弹窗表单控件
+   * 将当前偏好设置同步到页面根属性、顶栏主题图标与设置弹窗控件
    */
   public applyVisualPreferences(): void {
     const {
@@ -177,11 +175,26 @@ class QuizRenderer {
     document.documentElement.setAttribute('data-theme', theme);
     document.documentElement.setAttribute('data-font', fontSize);
 
-    // 更新浏览器地址栏主题色（适配移动端沉浸体验）
+    // 同步浏览器状态栏颜色与当前主题完全贴合
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      const colorMap = { light: '#0f172a', sepia: '#3b3126', dark: '#020617' };
+      const colorMap: Record<ThemeMode, string> = {
+        light: '#ffffff',
+        sepia: '#faf6ec',
+        dark: '#131a29'
+      };
       metaTheme.setAttribute('content', colorMap[theme]);
+    }
+
+    // 同步顶栏主题切换按钮的矢量图标
+    const themeIconSlot = this.getEl('quickThemeIcon');
+    if (themeIconSlot) {
+      const iconMap: Record<ThemeMode, IconName> = {
+        light: 'sun',
+        sepia: 'eye',
+        dark: 'moon'
+      };
+      themeIconSlot.innerHTML = renderIcon(iconMap[theme], 'icon-svg');
     }
 
     const quickAutoNext = this.getEl<HTMLInputElement>('quickAutoNextToggle');
@@ -203,7 +216,7 @@ class QuizRenderer {
     setVal('setTheme', theme);
     setVal('setFontSize', fontSize);
 
-    // 同步左侧搜索范围复选框状态
+    // 同步搜索范围复选框状态
     const scopeGroup = this.getEl('searchScopeGroup');
     if (scopeGroup) {
       const scopeSet = new Set<SearchScopeKey>(searchScopes);
@@ -214,7 +227,7 @@ class QuizRenderer {
   }
 
   /**
-   * 切换欢迎引导视图与主刷题工作台视图
+   * 切换空题库引导页与主工作台可见性
    */
   public renderWorkspaceVisibility(hasBank: boolean): void {
     const welcome = this.getEl('welcomeView');
@@ -227,13 +240,13 @@ class QuizRenderer {
       welcome?.classList.add('hidden');
       main?.classList.remove('hidden');
       mobileDock?.classList.remove('hidden');
-      if (badge) badge.textContent = `共 ${store.allQuestions.length} 题`;
+      if (badge) badge.textContent = `${store.allQuestions.length} 题`;
       if (packTop) packTop.disabled = false;
     } else {
       welcome?.classList.remove('hidden');
       main?.classList.add('hidden');
       mobileDock?.classList.add('hidden');
-      if (badge) badge.textContent = '未加载题库';
+      if (badge) badge.textContent = '未加载';
       if (packTop) packTop.disabled = true;
     }
   }
@@ -274,13 +287,12 @@ class QuizRenderer {
   }
 
   /**
-   * 动态刷新题型胶囊组、工种分类下拉框、状态胶囊高亮与搜索清空按钮
+   * 动态刷新题型胶囊、工种分类下拉框、状态胶囊与搜索清空按钮
    */
   public renderDynamicFilters(): void {
     const typeCounts = store.getQuestionTypeCounts();
     const gzCounts = store.getGzCounts();
 
-    // 1. 题型筛选胶囊
     const typeGroup = this.getEl('typeFilterGroup');
     if (typeGroup) {
       if (typeCounts.size <= 1) {
@@ -288,7 +300,7 @@ class QuizRenderer {
         store.filters.qtype = 'all';
       } else {
         typeGroup.classList.remove('hidden');
-        let html = `<span class="pill ${store.filters.qtype === 'all' ? 'active' : ''}" data-qtype="all">全题型(${store.allQuestions.length})</span>`;
+        let html = `<span class="pill ${store.filters.qtype === 'all' ? 'active' : ''}" data-qtype="all">全部(${store.allQuestions.length})</span>`;
         typeCounts.forEach((count, qtype) => {
           const active = store.filters.qtype === qtype ? 'active' : '';
           html += `<span class="pill ${active}" data-qtype="${escapeHtml(qtype)}">${escapeHtml(qtype)}(${count})</span>`;
@@ -297,7 +309,6 @@ class QuizRenderer {
       }
     }
 
-    // 2. 分类/工种下拉框
     const gzSelect = this.getEl<HTMLSelectElement>('gzFilterSelect');
     if (gzSelect) {
       if (gzCounts.size <= 1) {
@@ -314,7 +325,6 @@ class QuizRenderer {
       }
     }
 
-    // 3. 做题状态高亮
     const statusGroup = this.getEl('statusFilterGroup');
     if (statusGroup) {
       statusGroup.querySelectorAll<HTMLElement>('.pill').forEach((pill) => {
@@ -322,7 +332,6 @@ class QuizRenderer {
       });
     }
 
-    // 4. 搜索清空按钮显隐
     const clearBtn = this.getEl('btnClearSearch');
     if (clearBtn) {
       clearBtn.classList.toggle('hidden', store.filters.keyword.length === 0);
@@ -330,7 +339,7 @@ class QuizRenderer {
   }
 
   /**
-   * 同步主模式标签（顺序/随机/考试）与独立视图模式标签（做题/背题）
+   * 同步主模式标签（顺序/随机/模拟考）与独立视图标签（做题/背题）
    */
   public renderModeAndViewTabs(): void {
     const modeTabs = this.getEl('modeTabs');
@@ -347,15 +356,16 @@ class QuizRenderer {
       });
     }
 
-    // 同步移动端底部操控坞的「背题 / 做题」快捷按钮
+    // 同步移动端底部操控坞的「背题 / 做题」切换键（采用矢量 SVG）
     const mobileViewBtn = this.getEl('btnToggleViewMobile');
     if (mobileViewBtn) {
       const isRecite = store.viewMode === 'recite';
-      mobileViewBtn.textContent = isRecite ? '✏️ 做题' : '📖 背题';
+      mobileViewBtn.innerHTML = isRecite
+        ? `${renderIcon('editPen', 'icon-svg icon-sm')}<span>做题</span>`
+        : `${renderIcon('bookOpen', 'icon-svg icon-sm')}<span>背题</span>`;
       mobileViewBtn.classList.toggle('btn-primary', isRecite);
     }
 
-    // 模拟考试进行中隐藏左侧常规筛选栏，避免干扰试卷序列
     const filterSection = this.getEl('filterSection');
     if (filterSection) {
       filterSection.classList.toggle('hidden', store.sessionMode === 'exam');
@@ -363,7 +373,7 @@ class QuizRenderer {
   }
 
   /**
-   * 计算指定题号格子在答题卡上的 CSS 类名
+   * 计算答题卡单个题号格子的 CSS 类名
    */
   private buildCardCellClass(q: NormalizedQuestion, idx: number): string {
     let cls = 'q-cell';
@@ -388,7 +398,7 @@ class QuizRenderer {
   }
 
   /**
-   * 全量构建左侧答题卡（采用 DocumentFragment 批量挂载，单次 DOM 回流）
+   * 全量构建答题卡（DocumentFragment 批量挂载）
    */
   public renderCardGridFull(): void {
     const grid = this.getEl('cardGrid');
@@ -397,7 +407,7 @@ class QuizRenderer {
     if (!grid) return;
 
     const list = store.filteredQuestions;
-    if (countLabel) countLabel.textContent = `当前列表 ${list.length} 题`;
+    if (countLabel) countLabel.textContent = `共 ${list.length} 题`;
     if (jumpInput) jumpInput.max = String(Math.max(1, list.length));
 
     const frag = document.createDocumentFragment();
@@ -413,7 +423,7 @@ class QuizRenderer {
   }
 
   /**
-   * O(1) 增量更新单个答题卡节点（切换题目/作答/收藏/写笔记时调用）
+   * O(1) 增量刷新指定题号格子
    */
   public updateCardCell(idx: number, scrollIntoView = false): void {
     const grid = this.getEl('cardGrid');
@@ -429,7 +439,7 @@ class QuizRenderer {
   }
 
   /**
-   * 渲染当前题目工作台（含按搜索范围精准高亮、背题/做题双态与个人笔记）
+   * 渲染当前题目工作台（紧凑单行头部 + 矢量 SVG + 字段级搜索高亮）
    */
   public renderQuestion(): void {
     const list = store.filteredQuestions;
@@ -451,11 +461,11 @@ class QuizRenderer {
     const kw = store.filters.keyword;
     const scopeSet = new Set<SearchScopeKey>(store.filters.searchScopes);
 
-    // 1. 头部徽章与连对激励标签
+    // 1. 头部精简徽章与连对标签
     const posStr = `${store.currentIndex + 1} / ${list.length}`;
     const qPosText = this.getEl('qPosText');
-    if (qPosText) qPosText.textContent = `第 ${posStr} 题`;
-    if (mobileBadge) mobileBadge.textContent = posStr;
+    if (qPosText) qPosText.textContent = posStr;
+    if (mobileBadge) mobileBadge.textContent = `${store.currentIndex + 1}/${list.length}`;
 
     const qIdText = this.getEl('qIdText');
     if (qIdText) qIdText.textContent = `#${q.id}`;
@@ -474,26 +484,26 @@ class QuizRenderer {
       const showStreak = store.sessionMode !== 'exam' && store.userState.currentStreak >= 2;
       streakTag.classList.toggle('hidden', !showStreak);
       if (showStreak) {
-        streakTag.textContent = `🔥 ${store.userState.currentStreak} 连对`;
+        streakTag.innerHTML = `${renderIcon('zap', 'icon-svg icon-xs')}<span>${store.userState.currentStreak}连对</span>`;
       }
     }
 
-    // 2. 收藏与笔记工具按钮状态
+    // 2. 收藏与笔记按钮（采用统一矢量 SVG + 桌面端文案）
     const isFav = store.favSet.has(q.id);
     const favBtn = this.getEl('btnToggleFav');
     if (favBtn) {
-      favBtn.textContent = isFav ? '★ 已收藏' : '☆ 收藏';
+      favBtn.innerHTML = `${renderIcon(isFav ? 'starFilled' : 'star', 'icon-svg icon-sm')}<span class="btn-label-desktop">${isFav ? '已收藏' : '收藏'}</span>`;
       favBtn.classList.toggle('fav-active', isFav);
     }
 
     const savedNote = (store.userState.notes[q.id] || '').trim();
     const noteBtn = this.getEl('btnToggleNote');
     if (noteBtn) {
-      noteBtn.textContent = savedNote ? '📝 已记笔记' : '📝 笔记';
+      noteBtn.innerHTML = `${renderIcon('fileText', 'icon-svg icon-sm')}<span class="btn-label-desktop">${savedNote ? '已记笔记' : '笔记'}</span>`;
       noteBtn.classList.toggle('note-active', savedNote.length > 0);
     }
 
-    // 3. 题干文本（仅当用户勾选「题干」搜索范围时高亮关键词）与配图
+    // 3. 题干文本与配图
     const qStemEl = this.getEl('qStem');
     if (qStemEl) {
       const stemHtml = scopeSet.has('stem') ? highlightText(q.stem, kw) : escapeHtml(q.stem);
@@ -511,8 +521,7 @@ class QuizRenderer {
       }
     }
 
-    // 4. 判定当前是否应展示答案与解析
-    //    背题模式（viewMode === 'recite'）下直接展示答案解析，不改变当前题与原有做题记录
+    // 4. 判定答案与解析展示状态
     let userAns = '';
     let showResult = false;
     let isLockedForInput = false;
@@ -534,14 +543,13 @@ class QuizRenderer {
       }
     }
 
-    // 控制「重做本题」按钮显示（练习模式下只要本题有作答记录即可一键重做）
     const redoBtn = this.getEl('btnRedoSingle');
     if (redoBtn) {
       const canRedo = store.sessionMode !== 'exam' && Boolean(store.userState.records[q.id]);
       redoBtn.classList.toggle('hidden', !canRedo);
     }
 
-    // 5. 构建选项视觉视图（开启选项乱序且为非判断题的做题/考试模式时启用乱序映射）
+    // 5. 构建选项视觉视图
     const needShuffle =
       store.settings.shuffleOptions && !q.isJudge && store.viewMode !== 'recite';
 
@@ -567,7 +575,7 @@ class QuizRenderer {
       store.currentOptionViewQid = q.id;
     }
 
-    // 6. 渲染选项卡片列表
+    // 6. 渲染选项卡片列表（判断题角标与右侧判题标记统一使用 SVG）
     const optionsList = this.getEl('optionsList');
     if (optionsList) {
       const optFrag = document.createDocumentFragment();
@@ -580,15 +588,15 @@ class QuizRenderer {
 
         const isRightOpt = isOptionMatched(q, opt.key, q.answer);
         const isUserOpt = isOptionMatched(q, opt.key, userAns);
-        let statusIcon = '';
+        let statusSvg = '';
 
         if (showResult) {
           if (isRightOpt) {
             cls += ' correct';
-            statusIcon = '✓';
+            statusSvg = renderIcon('check', 'icon-svg');
           } else if (isUserOpt) {
             cls += ' wrong';
-            statusIcon = '✗';
+            statusSvg = renderIcon('xMark', 'icon-svg');
           }
         } else if (q.isMulti) {
           if (store.multiTempSet.has(opt.key) || (store.sessionMode === 'exam' && isUserOpt)) {
@@ -601,18 +609,24 @@ class QuizRenderer {
         card.className = cls;
         card.dataset.optKey = opt.key;
 
+        let badgeHtml = escapeHtml(opt.displayBadge);
+        if (q.isJudge) {
+          if (opt.key === '正确') badgeHtml = renderIcon('check', 'icon-svg icon-xs');
+          else if (opt.key === '错误') badgeHtml = renderIcon('xMark', 'icon-svg icon-xs');
+        }
+
         const textHtml = highlightOpt ? highlightText(opt.text, kw) : escapeHtml(opt.text);
         const imgHtml = opt.img
           ? `<img src="${escapeHtml(opt.img)}" class="q-image" alt="选项配图" />`
           : '';
 
         card.innerHTML = `
-          <span class="opt-badge">${escapeHtml(opt.displayBadge)}</span>
+          <span class="opt-badge">${badgeHtml}</span>
           <div class="opt-content">
             <div>${textHtml}</div>
             ${imgHtml}
           </div>
-          ${statusIcon ? `<span class="opt-status-icon">${statusIcon}</span>` : ''}
+          ${statusSvg ? `<span class="opt-status-icon">${statusSvg}</span>` : ''}
         `;
         optFrag.appendChild(card);
       });
@@ -621,20 +635,18 @@ class QuizRenderer {
       optionsList.appendChild(optFrag);
     }
 
-    // 7. 多选题确认提交按钮
+    // 7. 多选题提交按钮显隐
     const multiWrap = this.getEl('multiActionWrap');
     if (multiWrap) {
       const showMultiSubmit = q.isMulti && !showResult && store.sessionMode !== 'exam';
       multiWrap.classList.toggle('hidden', !showMultiSubmit);
     }
 
-    // 切题或重新渲染时自动收起未打开的笔记输入框（由笔记按钮显式控制）
     this.getEl('noteEditorWrap')?.classList.add('hidden');
 
-    // 8. 答案、官方解析、AI解析与个人笔记展示区
+    // 8. 答案、解析与个人笔记展示区
     const answerSection = this.getEl('answerSection');
     if (answerSection) {
-      // 即使在做题模式未作答时，若用户给本题写了笔记，也允许单独展示笔记卡片
       const shouldShowAnswerArea = showResult || savedNote.length > 0;
       answerSection.classList.toggle('hidden', !shouldShowAnswerArea);
 
@@ -655,7 +667,7 @@ class QuizRenderer {
             .join('');
           if (ansCorrectEl) ansCorrectEl.textContent = visualRight || q.answer;
           if (ansOrigHint) {
-            ansOrigHint.textContent = `（已开启选项乱序，原题库标准答案为 ${q.answer}）`;
+            ansOrigHint.textContent = `选项已乱序，原标准答案为 ${q.answer}`;
             ansOrigHint.classList.remove('hidden');
           }
           this.renderUserChoiceText(visualUser, userAns === q.answer);
@@ -665,7 +677,6 @@ class QuizRenderer {
           this.renderUserChoiceText(userAns, userAns === q.answer);
         }
 
-        // 官方解析卡片
         const offCard = this.getEl('officialAnalysisCard');
         const offBody = this.getEl('officialAnalysisBody');
         if (offCard && offBody) {
@@ -677,7 +688,6 @@ class QuizRenderer {
           }
         }
 
-        // AI 智能解析卡片
         const aiCard = this.getEl('aiAnalysisCard');
         const aiBody = this.getEl('aiAnalysisBody');
         if (aiCard && aiBody) {
@@ -695,7 +705,6 @@ class QuizRenderer {
         this.getEl('aiAnalysisCard')?.classList.add('hidden');
       }
 
-      // 个人笔记卡片
       const noteCard = this.getEl('savedNoteCard');
       const noteBody = this.getEl('savedNoteBody');
       if (noteCard && noteBody) {
@@ -708,7 +717,7 @@ class QuizRenderer {
       }
     }
 
-    // 9. 更新桌面端与移动端上下题按钮可用状态
+    // 9. 上下题按钮禁用态同步
     const isFirst = store.currentIndex <= 0;
     const isLast = store.currentIndex >= list.length - 1;
     const setDisabled = (id: string, disabled: boolean): void => {
@@ -736,8 +745,7 @@ class QuizRenderer {
   }
 
   /**
-   * 渲染模拟考试自定义组卷弹窗中的「多题型勾选 + 数量/比例配置列表」
-   * @param candidatePool 当前所选抽题来源池（全库 / 未做 / 错题 / 当前筛选）
+   * 渲染模拟考试自定义组卷弹窗中的多题型勾选与配额列表
    */
   public renderExamAllocationUI(candidatePool: readonly NormalizedQuestion[]): void {
     const listContainer = this.getEl('examTypeAllocList');
@@ -748,7 +756,7 @@ class QuizRenderer {
 
     const isRatio = store.examAllocMode === 'ratio';
     totalRow?.classList.toggle('hidden', !isRatio);
-    if (colLabel) colLabel.textContent = isRatio ? '抽题比例权重 (%)' : '抽取题数';
+    if (colLabel) colLabel.textContent = isRatio ? '比例权重 (%)' : '抽取题数';
 
     modeTabs?.querySelectorAll<HTMLElement>('.seg-tab').forEach((tab) => {
       tab.classList.toggle('active', tab.dataset.alloc === store.examAllocMode);
@@ -766,7 +774,6 @@ class QuizRenderer {
     const frag = document.createDocumentFragment();
     allTypes.forEach((qtype) => {
       const available = typeCounts.get(qtype) || 0;
-      // 若尚未为该题型初始化规则，按合理默认值生成
       if (!store.examTypeRules[qtype]) {
         const defaultCount = Math.min(available, Math.max(10, Math.round(100 / allTypes.length)));
         const defaultRatio = Math.round(100 / allTypes.length);
@@ -778,7 +785,6 @@ class QuizRenderer {
         };
       }
       const rule = store.examTypeRules[qtype];
-      // 库存为 0 时自动禁用勾选，防止空抽
       const checked = rule.enabled && available > 0;
       const inputVal = isRatio ? rule.ratio : Math.min(rule.count, available);
       const unitLabel = isRatio ? '%' : '题';
@@ -814,7 +820,7 @@ class QuizRenderer {
   }
 
   /**
-   * 实时计算并展示当前模拟考试组卷配置的精确抽题预览汇总
+   * 实时计算并展示当前模拟考试组卷配置的抽题汇总
    */
   public updateExamAllocSummary(candidatePool: readonly NormalizedQuestion[]): Record<string, number> {
     const summaryEl = this.getEl('examAllocSummary');
@@ -826,7 +832,7 @@ class QuizRenderer {
     );
 
     if (enabledRules.length === 0) {
-      if (summaryEl) summaryEl.textContent = '⚠️ 请至少勾选一种有可用库存的题型';
+      if (summaryEl) summaryEl.textContent = '请至少勾选一种有可用库存的题型';
       return allocation;
     }
 
@@ -842,12 +848,11 @@ class QuizRenderer {
       });
       if (summaryEl) {
         summaryEl.textContent =
-          sum > 0 ? `预计共抽取 ${sum} 题（${parts.join(' + ')}）` : '⚠️ 请为已勾选的题型设置大于 0 的抽题数量';
+          sum > 0 ? `预计共抽取 ${sum} 题（${parts.join(' + ')}）` : '请为已勾选题型设置大于 0 的数量';
       }
       return allocation;
     }
 
-    // 比例模式：使用最大余额法 + 库存封顶重分配算法精确计算各题型实抽题数
     const totalInput = this.getEl<HTMLInputElement>('examTotalCountInput');
     const targetTotal = Math.max(1, parseInt(totalInput?.value || '100', 10) || 100);
     const ratioInputs = enabledRules.map((r) => ({
@@ -866,32 +871,32 @@ class QuizRenderer {
       allocation[r.qtype] = n;
       actualTotal += n;
       const pct = totalWeight > 0 ? Math.round(((r.ratio || 0) / totalWeight) * 100) : 0;
-      detailParts.push(`${r.qtype} ${n} 题（约 ${pct}%）`);
+      detailParts.push(`${r.qtype} ${n} 题（${pct}%）`);
     });
 
     if (summaryEl) {
       summaryEl.textContent =
         actualTotal > 0
           ? `预计共抽取 ${actualTotal} 题：${detailParts.join(' + ')}`
-          : '⚠️ 请为已勾选的题型设置大于 0 的比例权重';
+          : '请为已勾选题型设置大于 0 的比例权重';
     }
     return allocation;
   }
 
   /**
-   * 更新模拟考试倒计时徽章（最后 5 分钟触发红色紧迫闪烁提醒）
+   * 更新模拟考试倒计时徽章（内置矢量时钟图标）
    */
   public updateExamTimer(remainingSec: number, visible: boolean): void {
     const badge = this.getEl('examTimerBadge');
     if (!badge) return;
     badge.classList.toggle('hidden', !visible);
     if (!visible) return;
-    badge.textContent = `⏱ ${formatDuration(remainingSec)}`;
+    badge.innerHTML = `${renderIcon('clock', 'icon-svg icon-sm')}<span>${formatDuration(remainingSec)}</span>`;
     badge.classList.toggle('urgent', remainingSec > 0 && remainingSec <= 300);
   }
 
   /**
-   * 渲染模拟考试成绩深度分析报告弹窗正文
+   * 渲染模拟考试成绩分析报告弹窗正文
    */
   public renderExamReport(data: ExamReportData): void {
     const body = this.getEl('examReportBody');
@@ -915,17 +920,17 @@ class QuizRenderer {
     body.innerHTML = `
       <div class="report-score">
         <div class="report-score-num ${data.passed ? 'text-success' : 'text-danger'}">
-          ${data.score}<span style="font-size: 18px; font-weight: 600;"> 分</span>
+          ${data.score}<span style="font-size: 16px; font-weight: 600;"> 分</span>
         </div>
-        <div style="margin-top: 8px; font-weight: 700; font-size: 15px; color: var(--text-primary);">
+        <div style="margin-top: 8px; font-weight: 700; font-size: 14.5px; color: var(--text-primary);">
           ${
             data.passed
-              ? `✅ 恭喜合格通过！（及格线 ${data.passScore} 分）`
-              : `⚠️ 暂未达到及格线（${data.passScore} 分），错题已自动收录至错题本`
+              ? `成绩合格（及格线 ${data.passScore} 分）`
+              : `未达及格线（${data.passScore} 分），错题已自动加入错题本`
           }
         </div>
-        <div style="font-size: 13px; color: var(--text-muted); margin-top: 6px;">
-          总题数：${data.totalQuestions} 题 · 答对：${data.totalCorrect} 题 · 错题/未答：${wrongCount} 题 · 用时：${formatDuration(data.usedSeconds)}
+        <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 6px;">
+          总题数 ${data.totalQuestions} 题 · 答对 ${data.totalCorrect} 题 · 错题/未答 ${wrongCount} 题 · 用时 ${formatDuration(data.usedSeconds)}
         </div>
       </div>
 
@@ -935,7 +940,7 @@ class QuizRenderer {
             <th>题型</th>
             <th>抽题数</th>
             <th>答对</th>
-            <th>答错/未答</th>
+            <th>错题/未答</th>
             <th>得分率</th>
           </tr>
         </thead>
@@ -945,7 +950,7 @@ class QuizRenderer {
   }
 
   /**
-   * 获取当前模拟考试来源池选项值
+   * 读取当前模拟考试来源池选项值
    */
   public getSelectedExamScope(): ExamSourceScope {
     const sel = this.getEl<HTMLSelectElement>('examScopeSelect');

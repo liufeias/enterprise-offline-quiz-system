@@ -1,17 +1,17 @@
 # ==============================================================================
 # 文件路径：.github/workflows/build.yml
-# 模块职责：企业级 GitHub Actions 自动化构建与发布流水线（Node.js 24 原生兼容版）
+# 模块职责：企业级 GitHub Actions 自动化构建与发布流水线（纯 Node.js 24 无警告版）
 # ------------------------------------------------------------------------------
-# 功能说明：
-# 1. 全面升级至 actions/checkout@v5、actions/setup-node@v5、actions/upload-artifact@v5
-#    及 Node.js 24 运行时，彻底消除 GitHub Actions 的 Node.js 20 弃用警告。
-# 2. 执行严格的 TypeScript 全量静态类型检查（npm run typecheck）。
-# 3. 同步构建两套生产级产物：
-#    - 服务器部署多文件版本（dist/ -> 同步打包为 quiz-server-multifile-dist.zip）
-#    - 支持导入 JSON 的单文件离线版本（dist-offline/index.html）
-# 4. 自动将离线单文件母版复制一份至 dist/offline-template.html，使服务器部署版本
-#    也能原生联动「打包带题库独立 HTML」功能，开箱即用。
-# 5. 自动上传双产物至 Actions Artifacts；推送 v* 版本标签时自动发布 GitHub Release。
+# 关键修复与生产级设计：
+# 1. 所有官方 Action 均升级至原生运行于 Node.js 24 的版本：
+#    - actions/checkout@v5
+#    - actions/setup-node@v5
+#    - actions/upload-artifact@v6（修复 v5 仍锁定 Node.js 20 触发弃用警告的问题）
+# 2. 移除第三方基于 Node.js 20 的 Release Action，改用 GitHub Runner 原生预装的
+#    GitHub CLI（gh release create）发布版本附件，彻底杜绝任何 Node.js 20 弃用警告。
+# 3. 执行严格 TypeScript 静态检查后，同步产出：
+#    - 服务器多文件部署包（dist/ 与 quiz-server-multifile-dist.zip，内含离线母版）
+#    - 支持导入 JSON 的单文件离线版 HTML（dist-offline/index.html）
 # ==============================================================================
 
 name: Build & Release Dual-Target Quiz System
@@ -46,7 +46,7 @@ jobs:
         with:
           node-version: '24'
 
-      - name: 3. 安装项目依赖（兼容锁文件与非锁文件仓库）
+      - name: 3. 安装项目依赖（兼容锁文件与无锁文件仓库）
         run: |
           if [ -f package-lock.json ]; then
             npm ci || npm install
@@ -68,25 +68,25 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
 
-          # 校验服务器多文件版本与单文件离线版本的核心入口均非空存在
+          # 校验服务器多文件版与单文件离线版核心入口文件非空
           test -s dist/index.html
           test -d dist/assets
           test -s dist-offline/index.html
 
-          # 将单文件离线版作为母版内置到服务器部署目录，使服务器版也支持一键导出带题库独立 HTML
+          # 将单文件离线版内置为服务器目录母版，确保服务器部署版同样可一键导出独立 HTML
           cp dist-offline/index.html dist/offline-template.html
 
-          # 将完整的服务器部署目录压缩为标准 zip 包
+          # 打包服务器部署多文件目录为标准 zip 压缩包
           (cd dist && zip -r ../release-assets/quiz-server-multifile-dist.zip .)
 
-          # 复制并规范命名单文件离线版本 HTML（支持导入/合并 JSON 及二次打包）
-          cp dist-offline/index.html "release-assets/离线刷题系统-支持导入JSON单文件版.html"
+          # 复制并规范命名支持导入 JSON 的单文件离线 HTML
+          cp dist-offline/index.html "release-assets/离线题库-支持导入JSON单文件版.html"
 
           echo "=== 双形态构建产物清单 ==="
           ls -lh release-assets/
 
       - name: 8. 上传服务器部署多文件版 Artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: server-multifile-dist
           path: |
@@ -95,18 +95,30 @@ jobs:
           retention-days: 30
 
       - name: 9. 上传单文件离线版 Artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: offline-singlefile-html
-          path: release-assets/离线刷题系统-支持导入JSON单文件版.html
+          path: release-assets/离线题库-支持导入JSON单文件版.html
           retention-days: 30
 
-      - name: 10. 推送版本标签时自动发布 GitHub Release
+      - name: 10. 推送版本标签时使用原生 GitHub CLI 发布 Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            release-assets/quiz-server-multifile-dist.zip
-            release-assets/离线刷题系统-支持导入JSON单文件版.html
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME}"
+          # 若同版本 Release 已存在则更新附件，否则新建 Release 并自动生成变更日志
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              release-assets/quiz-server-multifile-dist.zip \
+              "release-assets/离线题库-支持导入JSON单文件版.html" \
+              --clobber
+          else
+            gh release create "${TAG_NAME}" \
+              release-assets/quiz-server-multifile-dist.zip \
+              "release-assets/离线题库-支持导入JSON单文件版.html" \
+              --title "${TAG_NAME}" \
+              --generate-notes
+          fi
 

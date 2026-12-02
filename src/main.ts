@@ -3,12 +3,14 @@
  * 文件路径：src/main.ts
  * 模块职责：应用引导主入口、全局 DOM 事件总线、移动端滑屏手势与键盘快捷键系统
  * ----------------------------------------------------------------------------
- * 架构说明：
- * 本入口严格隔离视图渲染与业务逻辑，负责：
- * 1. 引入全局设计系统样式（由 Vite 按构建目标自动拆分为独立 CSS 或内联进单文件）。
- * 2. 挂载自动保存状态回调及页面隐藏/退出前的兜底刷盘监听（visibilitychange / pagehide）。
- * 3. 启动期双源校准用户进度（localStorage 与 IndexedDB 镜像取最新）并恢复题库。
- * 4. 统一绑定桌面与移动端全部交互控件、防抖检索、手势滑动与高效率全键盘快捷键。
+ * 核心架构与生产级保障：
+ * 1. 严格分层：本入口只负责依赖装配、生命周期钩子与用户输入事件分发，
+ *    不包含任何直接的 DOM 模板拼接或业务状态计算。
+ * 2. 彻底清理浮夸 Emoji 提示文案，交互反馈克制、精准、专业。
+ * 3. 启动期执行双端持久化校准（比对 localStorage 与 IndexedDB 镜像时间戳），
+ *    并在页面切后台或关闭前绑定 visibilitychange / pagehide / beforeunload 刷盘兜底。
+ * 4. 完整支持桌面全键盘快捷键（A-F / 1-6 / Y / N / Enter / ← / → / B / S / M / Esc）
+ *    与移动端带垂直防误触阈值的左右滑屏切题手势。
  * ============================================================================
  */
 
@@ -31,18 +33,20 @@ import { FeedbackUI } from './ui/feedback';
 import { Renderer } from './ui/renderer';
 import { debounce } from './utils/helpers';
 
-/** 移动端左右滑屏切题灵敏度阈值 */
+/** 移动端左右滑屏切题的最小水平位移阈值（px） */
 const SWIPE_THRESHOLD_X = 56;
+
+/** 判定为水平滑屏时允许的最大垂直偏移量（px），防止干扰上下滚动看解析 */
 const SWIPE_MAX_VERTICAL_DRIFT = 46;
 
 /**
- * 绑定所有用户界面交互事件（高频列表全部采用事件委托）
+ * 统一绑定全部交互事件（高频列表与控件组均使用父容器事件委托）
  */
 function bindAllEvents(): void {
   const jsonInput = document.getElementById('jsonFileInput') as HTMLInputElement | null;
   const progressInput = document.getElementById('progressFileInput') as HTMLInputElement | null;
 
-  // 1. JSON 题库导入（纯净内嵌锁定版下对应节点已被移除，此处做空安全判断）
+  // 1. JSON 题库导入（纯净内嵌锁定版下对应入口节点已被移除，此处做空安全与权限双重守卫）
   const triggerJsonPicker = (): void => {
     if (!jsonInput || store.isEmbeddedLocked) return;
     jsonInput.value = '';
@@ -50,29 +54,29 @@ function bindAllEvents(): void {
   };
   document.getElementById('btnImportTop')?.addEventListener('click', triggerJsonPicker);
   document.getElementById('btnWelcomeImport')?.addEventListener('click', triggerJsonPicker);
-  jsonInput?.addEventListener('change', (e) => {
+  jsonInput?.addEventListener('change', (e: Event) => {
     const target = e.target as HTMLInputElement;
     void Controller.importQuestionFiles(target.files);
   });
 
-  // 拖拽导入 JSON 文件支持
+  // 引导页拖拽多文件 JSON 导入
   const dropZone = document.getElementById('dropZone');
   if (dropZone && !store.isEmbeddedLocked) {
-    dropZone.addEventListener('dragover', (e) => {
+    dropZone.addEventListener('dragover', (e: DragEvent) => {
       e.preventDefault();
       dropZone.classList.add('dragover');
     });
     dropZone.addEventListener('dragleave', () => {
       dropZone.classList.remove('dragover');
     });
-    dropZone.addEventListener('drop', (e) => {
+    dropZone.addEventListener('drop', (e: DragEvent) => {
       e.preventDefault();
       dropZone.classList.remove('dragover');
       void Controller.importQuestionFiles(e.dataTransfer?.files ?? null);
     });
   }
 
-  // 2. 顶部与设置入口按钮
+  // 2. 顶部全局功能按钮（打包独立版 / 快捷字号 / 快捷主题 / 设置 / 快捷键说明）
   document.getElementById('btnPackTop')?.addEventListener('click', () => {
     void Controller.packStandaloneHtml();
   });
@@ -81,40 +85,6 @@ function bindAllEvents(): void {
   });
   document.getElementById('btnShowShortcuts')?.addEventListener('click', () => {
     FeedbackUI.openModal('shortcutsModal');
-  });
-
-  // 3. 主会话模式切换（顺序 / 随机 / 模拟考试）
-  Renderer.getEl('modeTabs')?.addEventListener('click', (e) => {
-    const tab = (e.target as HTMLElement | null)?.closest<HTMLElement>('.seg-tab');
-    const mode = tab?.dataset.mode as SessionMode | undefined;
-    if (mode) {
-      void Controller.switchSessionMode(mode);
-    }
-  });
-
-  // 4. 做题模式 ↔ 背题模式独立自由切换（不改变当前显示题目）
-  Renderer.getEl('viewModeToggle')?.addEventListener('click', (e) => {
-    const tab = (e.target as HTMLElement | null)?.closest<HTMLElement>('.seg-tab');
-    const view = tab?.dataset.view as StudyViewMode | undefined;
-    if (view) {
-      Controller.switchViewMode(view);
-    }
-  });
-  document.getElementById('btnToggleViewMobile')?.addEventListener('click', () => {
-    Controller.toggleViewMode();
-  });
-
-  // 5. 工具栏快捷控制：答对自动下一题开关、快速循环字号、快速循环主题
-  Renderer.getEl<HTMLInputElement>('quickAutoNextToggle')?.addEventListener('change', (e) => {
-    const checked = (e.target as HTMLInputElement).checked;
-    store.settings.autoNextOnCorrect = checked;
-    store.persistSettings();
-    Renderer.applyVisualPreferences();
-    FeedbackUI.toast(
-      checked ? '✅ 已开启：答对自动跳转下一题' : '⏸️ 已关闭：答对停留在当前题',
-      'info',
-      1600
-    );
   });
 
   document.getElementById('btnQuickFont')?.addEventListener('click', () => {
@@ -129,36 +99,70 @@ function bindAllEvents(): void {
     store.settings.fontSize = next;
     store.persistSettings();
     Renderer.applyVisualPreferences();
-    FeedbackUI.toast(`字号已切换为：${labels[next]}`, 'info', 1300);
+    FeedbackUI.toast(`字号：${labels[next]}`, 'info', 1200);
   });
 
   document.getElementById('btnQuickTheme')?.addEventListener('click', () => {
     const order: readonly ThemeMode[] = ['light', 'sepia', 'dark'];
     const labels: Record<ThemeMode, string> = {
-      light: '☀️ 明亮商务',
-      sepia: '📜 羊皮护眼',
-      dark: '🌙 暗夜深色'
+      light: '浅色模式',
+      sepia: '羊皮护眼',
+      dark: '暗夜模式'
     };
     const next = order[(order.indexOf(store.settings.theme) + 1) % order.length];
     store.settings.theme = next;
     store.persistSettings();
     Renderer.applyVisualPreferences();
-    FeedbackUI.toast(`主题已切换为：${labels[next]}`, 'info', 1300);
+    FeedbackUI.toast(`已切换至${labels[next]}`, 'info', 1200);
   });
 
-  // 6. 左侧多维筛选（题型 / 工种分类 / 状态 / 搜索 / 自由多选搜索范围）
-  Renderer.getEl('typeFilterGroup')?.addEventListener('click', (e) => {
+  // 3. 会话主模式切换（顺序 / 随机 / 模拟考试）
+  Renderer.getEl('modeTabs')?.addEventListener('click', (e: MouseEvent) => {
+    const tab = (e.target as HTMLElement | null)?.closest<HTMLElement>('.seg-tab');
+    const mode = tab?.dataset.mode as SessionMode | undefined;
+    if (mode) {
+      void Controller.switchSessionMode(mode);
+    }
+  });
+
+  // 4. 做题模式 ↔ 背题模式独立自由切换（桌面分段开关 + 移动端操控坞按钮，均不改变当前题目）
+  Renderer.getEl('viewModeToggle')?.addEventListener('click', (e: MouseEvent) => {
+    const tab = (e.target as HTMLElement | null)?.closest<HTMLElement>('.seg-tab');
+    const view = tab?.dataset.view as StudyViewMode | undefined;
+    if (view) {
+      Controller.switchViewMode(view);
+    }
+  });
+  document.getElementById('btnToggleViewMobile')?.addEventListener('click', () => {
+    Controller.toggleViewMode();
+  });
+
+  // 5. 工作区工具栏「答对自动下一题」快捷开关
+  Renderer.getEl<HTMLInputElement>('quickAutoNextToggle')?.addEventListener('change', (e: Event) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    store.settings.autoNextOnCorrect = checked;
+    store.persistSettings();
+    Renderer.applyVisualPreferences();
+    FeedbackUI.toast(
+      checked ? '已开启答对自动跳转下一题' : '已关闭答对自动跳转下一题',
+      'info',
+      1500
+    );
+  });
+
+  // 6. 左侧多维筛选（题型 / 工种分类 / 状态 / 搜索关键词 / 自由多选搜索范围）
+  Renderer.getEl('typeFilterGroup')?.addEventListener('click', (e: MouseEvent) => {
     const pill = (e.target as HTMLElement | null)?.closest<HTMLElement>('.pill');
     if (pill?.dataset.qtype) {
       Controller.updateFilter({ qtype: pill.dataset.qtype });
     }
   });
 
-  Renderer.getEl<HTMLSelectElement>('gzFilterSelect')?.addEventListener('change', (e) => {
+  Renderer.getEl<HTMLSelectElement>('gzFilterSelect')?.addEventListener('change', (e: Event) => {
     Controller.updateFilter({ gz: (e.target as HTMLSelectElement).value });
   });
 
-  Renderer.getEl('statusFilterGroup')?.addEventListener('click', (e) => {
+  Renderer.getEl('statusFilterGroup')?.addEventListener('click', (e: MouseEvent) => {
     const pill = (e.target as HTMLElement | null)?.closest<HTMLElement>('.pill');
     if (pill?.dataset.status) {
       Controller.updateFilter({ status: pill.dataset.status as StatusFilter });
@@ -170,7 +174,7 @@ function bindAllEvents(): void {
   }, 200);
 
   const searchInput = Renderer.getEl<HTMLInputElement>('searchInput');
-  searchInput?.addEventListener('input', (e) => {
+  searchInput?.addEventListener('input', (e: Event) => {
     const val = (e.target as HTMLInputElement).value;
     Renderer.getEl('btnClearSearch')?.classList.toggle('hidden', val.length === 0);
     debouncedSearch(val);
@@ -185,26 +189,26 @@ function bindAllEvents(): void {
     Controller.updateFilter({ keyword: '' });
   });
 
-  // 自由选择搜索哪些部分（题干/选项/官方解析/AI解析/笔记）
-  Renderer.getEl('searchScopeGroup')?.addEventListener('change', (e) => {
-    const changedInput = e.target as HTMLInputElement;
-    if (changedInput.type !== 'checkbox') return;
+  // 自由选择搜索哪些字段（题干 / 选项 / 官方解析 / AI 解析 / 笔记，支持任意多选组合）
+  Renderer.getEl('searchScopeGroup')?.addEventListener('change', (e: Event) => {
+    const changedBox = e.target as HTMLInputElement;
+    if (changedBox.type !== 'checkbox') return;
 
     const group = Renderer.getEl('searchScopeGroup');
     if (!group) return;
-    const checkedValues: SearchScopeKey[] = [];
+    const selectedScopes: SearchScopeKey[] = [];
     group.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked').forEach((box) => {
-      checkedValues.push(box.value as SearchScopeKey);
+      selectedScopes.push(box.value as SearchScopeKey);
     });
 
-    // 强健性兜底：防止用户取消全部勾选导致搜索完全失效
-    if (checkedValues.length === 0) {
-      changedInput.checked = true;
+    // 至少保留一个搜索范围，避免用户误取消全部选项导致检索结果恒为空
+    if (selectedScopes.length === 0) {
+      changedBox.checked = true;
       FeedbackUI.toast('请至少保留勾选一个搜索范围', 'warning', 1800);
       return;
     }
 
-    Controller.updateFilter({ searchScopes: checkedValues });
+    Controller.updateFilter({ searchScopes: selectedScopes });
   });
 
   document.getElementById('btnResetFilters')?.addEventListener('click', () => {
@@ -212,7 +216,7 @@ function bindAllEvents(): void {
   });
 
   // 7. 答题卡点击委托与快速输入题号跳转
-  Renderer.getEl('cardGrid')?.addEventListener('click', (e) => {
+  Renderer.getEl('cardGrid')?.addEventListener('click', (e: MouseEvent) => {
     const cell = (e.target as HTMLElement | null)?.closest<HTMLElement>('.q-cell');
     if (!cell?.dataset.idx) return;
     const idx = parseInt(cell.dataset.idx, 10);
@@ -227,7 +231,7 @@ function bindAllEvents(): void {
     if (!jumpInput) return;
     const targetNum = parseInt(jumpInput.value, 10);
     if (Number.isNaN(targetNum) || targetNum < 1 || targetNum > store.filteredQuestions.length) {
-      FeedbackUI.toast(`请输入 1 ~ ${store.filteredQuestions.length} 之间的有效题号`, 'warning');
+      FeedbackUI.toast(`请输入 1 ~ ${store.filteredQuestions.length} 之间的题号`, 'warning');
       return;
     }
     Controller.jumpTo(targetNum - 1);
@@ -235,19 +239,19 @@ function bindAllEvents(): void {
     FeedbackUI.closeMobileDrawer();
   };
   document.getElementById('btnJumpGo')?.addEventListener('click', executeManualJump);
-  Renderer.getEl<HTMLInputElement>('jumpInput')?.addEventListener('keydown', (e) => {
+  Renderer.getEl<HTMLInputElement>('jumpInput')?.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.key === 'Enter') executeManualJump();
   });
 
-  // 8. 选项卡片点击事件委托
-  Renderer.getEl('optionsList')?.addEventListener('click', (e) => {
+  // 8. 选项卡片点击委托
+  Renderer.getEl('optionsList')?.addEventListener('click', (e: MouseEvent) => {
     const card = (e.target as HTMLElement | null)?.closest<HTMLElement>('.option-card');
     if (card?.dataset.optKey) {
       Controller.handleOptionSelect(card.dataset.optKey);
     }
   });
 
-  // 9. 题目控制栏、上下题导航与移动端抽屉
+  // 9. 单题工具、笔记、上下题切换与移动端抽屉开关
   document.getElementById('btnConfirmMulti')?.addEventListener('click', () => Controller.confirmMultiChoice());
   document.getElementById('btnCancelAutoJump')?.addEventListener('click', () => Controller.cancelAutoJump());
   document.getElementById('btnRedoSingle')?.addEventListener('click', () => Controller.redoCurrentQuestion());
@@ -270,12 +274,12 @@ function bindAllEvents(): void {
   document.getElementById('btnCloseDrawer')?.addEventListener('click', () => FeedbackUI.closeMobileDrawer());
   document.getElementById('drawerBackdrop')?.addEventListener('click', () => FeedbackUI.closeMobileDrawer());
 
-  // 10. 模拟考试组卷弹窗与考试操作
+  // 10. 模拟考试组卷配置与考试控制
   Renderer.getEl<HTMLSelectElement>('examScopeSelect')?.addEventListener('change', () => {
     Controller.refreshExamAllocForScope();
   });
 
-  Renderer.getEl('examAllocModeTabs')?.addEventListener('click', (e) => {
+  Renderer.getEl('examAllocModeTabs')?.addEventListener('click', (e: MouseEvent) => {
     const tab = (e.target as HTMLElement | null)?.closest<HTMLElement>('.seg-tab');
     const alloc = tab?.dataset.alloc as ExamAllocMode | undefined;
     if (alloc) Controller.setExamAllocMode(alloc);
@@ -286,21 +290,19 @@ function bindAllEvents(): void {
     Renderer.updateExamAllocSummary(pool);
   });
 
-  // 多题型勾选与数量/比例输入框事件委托
   const allocList = Renderer.getEl('examTypeAllocList');
-  allocList?.addEventListener('change', (e) => {
+  allocList?.addEventListener('change', (e: Event) => {
     const target = e.target as HTMLInputElement;
     if (!target.classList.contains('exam-type-check')) return;
     const qtype = target.dataset.qtype;
     if (!qtype) return;
-    // 同步控制同行数字输入框的禁用态
     const row = target.closest('.exam-alloc-row');
     const numInput = row?.querySelector<HTMLInputElement>('.exam-alloc-input');
     if (numInput) numInput.disabled = !target.checked;
     Controller.updateExamTypeRule(qtype, { enabled: target.checked });
   });
 
-  allocList?.addEventListener('input', (e) => {
+  allocList?.addEventListener('input', (e: Event) => {
     const target = e.target as HTMLInputElement;
     if (!target.classList.contains('exam-alloc-input')) return;
     const qtype = target.dataset.qtype;
@@ -318,7 +320,7 @@ function bindAllEvents(): void {
   });
   document.getElementById('btnReviewExamWrong')?.addEventListener('click', () => Controller.reviewExamWrongOnly());
 
-  // 11. 系统设置弹窗实时生效与持久化
+  // 11. 系统设置弹窗各项实时生效与持久化
   const bindSetting = (
     id: string,
     handler: (el: HTMLInputElement | HTMLSelectElement) => void,
@@ -372,7 +374,7 @@ function bindAllEvents(): void {
     progressInput.value = '';
     progressInput.click();
   });
-  progressInput?.addEventListener('change', (e) => {
+  progressInput?.addEventListener('change', (e: Event) => {
     const file = (e.target as HTMLInputElement).files?.[0];
     void Controller.importProgressFile(file);
   });
@@ -383,7 +385,7 @@ function bindAllEvents(): void {
     void Controller.clearLocalBank();
   });
 
-  // 12. 通用模态框关闭与异步确认弹窗按钮
+  // 12. 通用模态框与异步确认弹窗关闭控制
   document.querySelectorAll<HTMLElement>('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const targetId = btn.dataset.closeModal;
@@ -392,7 +394,7 @@ function bindAllEvents(): void {
   });
 
   document.querySelectorAll<HTMLElement>('.modal-overlay').forEach((overlay) => {
-    overlay.addEventListener('click', (e) => {
+    overlay.addEventListener('click', (e: MouseEvent) => {
       if (e.target === overlay) {
         FeedbackUI.closeModal(overlay.id);
       }
@@ -405,7 +407,7 @@ function bindAllEvents(): void {
 }
 
 /**
- * 绑定移动端答题卡片左右滑屏切题手势（带垂直防误触判断）
+ * 绑定移动端答题卡片左右滑屏切题手势
  */
 function bindSwipeGestures(): void {
   const workspace = document.getElementById('workspaceCard');
@@ -417,7 +419,7 @@ function bindSwipeGestures(): void {
 
   workspace.addEventListener(
     'touchstart',
-    (e) => {
+    (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -430,13 +432,12 @@ function bindSwipeGestures(): void {
 
   workspace.addEventListener(
     'touchend',
-    (e) => {
+    (e: TouchEvent) => {
       if (!tracking || e.changedTouches.length !== 1) return;
       tracking = false;
       const dx = e.changedTouches[0].clientX - startX;
       const dy = e.changedTouches[0].clientY - startY;
 
-      // 仅当水平滑动超过阈值且垂直漂移极小时触发切题，绝不干扰正常上下滑动阅读解析
       if (Math.abs(dx) >= SWIPE_THRESHOLD_X && Math.abs(dy) <= SWIPE_MAX_VERTICAL_DRIFT) {
         if (dx < 0) {
           Controller.jumpTo(store.currentIndex + 1);
@@ -450,11 +451,10 @@ function bindSwipeGestures(): void {
 }
 
 /**
- * 绑定桌面端高效全键盘快捷键
+ * 绑定桌面端全键盘高效快捷键
  */
 function bindKeyboardShortcuts(): void {
-  document.addEventListener('keydown', (e) => {
-    // 组合键（如 Ctrl+C 复制题目、Ctrl+F 浏览器查找）直接放行，避免劫持原生体验
+  document.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     if (e.key === 'Escape') {
@@ -488,7 +488,12 @@ function bindKeyboardShortcuts(): void {
     } else if (keyUpper === 'M') {
       e.preventDefault();
       Controller.toggleNoteEditor(true);
-    } else if (e.key === 'Enter' && q.isMulti && store.viewMode === 'practice' && store.sessionMode !== 'exam') {
+    } else if (
+      e.key === 'Enter' &&
+      q.isMulti &&
+      store.viewMode === 'practice' &&
+      store.sessionMode !== 'exam'
+    ) {
       const multiWrap = Renderer.getEl('multiActionWrap');
       if (multiWrap && !multiWrap.classList.contains('hidden')) {
         e.preventDefault();
@@ -501,7 +506,6 @@ function bindKeyboardShortcuts(): void {
         Controller.handleOptionSelect(q.options[1].key);
       }
     } else {
-      // 结合当前视觉顺序数组做映射，确保开启「选项乱序」时按键与屏幕字母完全一致
       const viewOpts =
         store.currentOptionViewQid === q.id && store.currentOptionView.length > 0
           ? store.currentOptionView
@@ -519,7 +523,7 @@ function bindKeyboardShortcuts(): void {
 }
 
 /**
- * 挂载页面生命周期自动保存兜底钩子（切后台 / 刷新 / 关页前强制刷盘）
+ * 绑定页面生命周期自动保存兜底钩子
  */
 function bindLifecyclePersistenceHooks(): void {
   document.addEventListener('visibilitychange', () => {
@@ -532,14 +536,14 @@ function bindLifecyclePersistenceHooks(): void {
 }
 
 /**
- * 应用异步引导启动流程
+ * 应用异步引导初始化流程
  */
 async function bootstrap(): Promise<void> {
   Renderer.initDomCache();
-  // 纯净独立版运行期物理移除导入与打包 UI 节点
+  // 纯净独立版运行期物理清除所有受限入口 DOM
   Renderer.enforceEmbeddedLockUI();
 
-  // 关联自动保存指示器
+  // 关联顶栏自动保存指示器
   store.setSaveStatusListener((status, label) => {
     FeedbackUI.updateSaveIndicator(status, label);
   });
@@ -550,12 +554,12 @@ async function bootstrap(): Promise<void> {
   bindKeyboardShortcuts();
   bindLifecyclePersistenceHooks();
 
-  // 双端校验恢复最新的用户进度（localStorage 与 IndexedDB 镜像时间戳比对）
+  // 启动期异步核对 localStorage 与 IndexedDB 镜像，始终恢复最新用户做题进度
   const latestUserState = await StorageService.loadLatestUserState();
   store.userState = latestUserState;
   store.syncSetsFromUserState();
 
-  // 加载题库：优先内嵌题库 -> 其次本地 IndexedDB / localStorage 缓存
+  // 按优先级加载题库：内嵌独立题库 -> 本地持久化缓存 -> 引导导入页
   if (Array.isArray(window.__EMBEDDED_QUESTIONS__) && window.__EMBEDDED_QUESTIONS__.length > 0) {
     store.allQuestions = normalizeQuestions(window.__EMBEDDED_QUESTIONS__);
     Renderer.renderWorkspaceVisibility(true);
@@ -577,7 +581,7 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-// 启动应用
+// 启动主应用
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', () => {
     void bootstrap();

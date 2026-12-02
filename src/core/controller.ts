@@ -1,18 +1,11 @@
 /**
  * ============================================================================
  * 文件路径：src/core/controller.ts
- * 模块职责：核心业务流程控制器（刷题、自由背题切换、多维搜索、模拟组卷与数据操作）
+ * 模块职责：核心业务流程控制器（自动保存、自由搜索、无损背题切换与多题型组卷）
  * ----------------------------------------------------------------------------
- * 核心能力保障：
- * 1. 做题记录全自动保存：每次答题、重做、收藏、编辑笔记、切换顺序位置均自动落盘。
- * 2. 自由多选搜索范围：支持同时按「题干 / 选项 / 官方解析 / AI解析 / 笔记」任意组合
- *    进行空格多词联合检索（所有关键词必须在所选范围内同时命中）。
- * 3. 做题模式 ↔ 背题模式无损切换：直接切换 viewMode 并局部重绘当前题目，严守当前
- *    题目索引与序列完全不变；同时保护未交卷的模拟考试不被误切背题。
- * 4. 自由度极高的模拟考试组卷：支持任选抽题池、勾选参与题型、切换「按题数 / 按比例」
- *    两种精确配额方式，实时倒计时与到时自动交卷，交卷后自动归集错题并出具分析报告。
- * 5. 纯净独立包底层权限守卫：当 store.isEmbeddedLocked === true 时，从方法入口彻底
- *    阻断导入 JSON、打包 HTML 与清空本地题库操作。
+ * 本轮优化说明：
+ * 全面清理所有交互提示中的 Emoji 与浮夸感叹文案，统一为克制、准确、专业的产品提示语，
+ * 同时完整保留自动落盘、自由搜索范围、做题/背题无损切题与最大余额法模拟组卷能力。
  * ============================================================================
  */
 
@@ -34,9 +27,9 @@ import { Renderer } from '../ui/renderer';
 import { shuffle, tokenizeKeyword } from '../utils/helpers';
 
 export interface RebuildListOptions {
-  /** 尝试尽量停留在指定题目 ID 上（用于筛选微调后保持用户阅读焦点） */
+  /** 重建筛选列表后尽量保持停留在指定题目 ID 上 */
   preserveQuestionId?: string | null;
-  /** 是否在顺序全库无筛选时恢复上次断点位置 */
+  /** 顺序全库无筛选时是否恢复历史断点位置 */
   restoreLastSeq?: boolean;
 }
 
@@ -46,7 +39,7 @@ class QuizBusinessController {
    * -------------------------------------------------------------------------- */
 
   /**
-   * 取消任何正在等待执行的「答对自动跳转下一题」定时任务
+   * 取消正在倒计时的「答对自动跳转下一题」任务，防止手动切题时发生连跳
    */
   public cancelAutoJump(): void {
     if (store.autoJumpTimer !== null) {
@@ -57,7 +50,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 回答正确后按用户配置延迟自动跳转至下一题
+   * 做题模式下回答正确后按用户设定延迟自动切换至下一题
    */
   private scheduleAutoJumpOnCorrect(): void {
     this.cancelAutoJump();
@@ -65,7 +58,7 @@ class QuizBusinessController {
     if (store.sessionMode === 'exam' || store.viewMode === 'recite') return;
 
     if (store.currentIndex >= store.filteredQuestions.length - 1) {
-      FeedbackUI.toast('🎉 已经是当前列表的最后一题！', 'success', 2000);
+      FeedbackUI.toast('已是当前列表最后一题', 'success', 1800);
       return;
     }
 
@@ -73,7 +66,7 @@ class QuizBusinessController {
     const bar = Renderer.getEl('autoJumpBar');
     const txt = Renderer.getEl('autoJumpText');
     if (txt) {
-      txt.textContent = `✅ 回答正确！${(delayMs / 1000).toFixed(1)} 秒后自动跳转下一题...`;
+      txt.textContent = `回答正确，${(delayMs / 1000).toFixed(1)} 秒后进入下一题`;
     }
     bar?.classList.remove('hidden');
 
@@ -81,7 +74,6 @@ class QuizBusinessController {
     store.autoJumpTimer = window.setTimeout(() => {
       store.autoJumpTimer = null;
       bar?.classList.add('hidden');
-      // 并发安全校验：仅当用户尚未手动切换走当前题时执行自动前进
       if (store.currentIndex === expectedIdx && expectedIdx < store.filteredQuestions.length - 1) {
         this.jumpTo(expectedIdx + 1);
       }
@@ -93,8 +85,7 @@ class QuizBusinessController {
    * -------------------------------------------------------------------------- */
 
   /**
-   * 校验单道题目是否满足「多词 + 自由勾选搜索范围」条件
-   * 规则：用户用空格输入的每一个关键词，都必须在已勾选的至少一个字段中出现（AND 逻辑）
+   * 校验单道题目是否命中用户勾选的搜索范围与全部空格分隔词条（AND 逻辑）
    */
   private matchesSearch(
     q: NormalizedQuestion,
@@ -150,7 +141,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 根据当前会话模式与组合筛选条件重建活动题目列表并渲染
+   * 根据当前会话模式与筛选条件重建活动题目序列并刷新视图
    */
   public rebuildFilteredList(options: RebuildListOptions = {}): void {
     this.cancelAutoJump();
@@ -193,7 +184,6 @@ class QuizBusinessController {
     store.currentOptionView = [];
     store.currentOptionViewQid = null;
 
-    // 决定重建后的落点索引：优先保持指定题目 -> 其次恢复顺序断点 -> 默认第 1 题
     let nextIdx = 0;
     if (options.preserveQuestionId) {
       const keepIdx = result.findIndex((q) => q.id === options.preserveQuestionId);
@@ -218,7 +208,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 设置筛选条件并立即刷新列表（若当前题仍在结果中则尽量维持焦点）
+   * 更新任意筛选条件并即时刷新题目列表
    */
   public updateFilter(patch: {
     qtype?: string;
@@ -244,7 +234,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 重置所有常规筛选条件与搜索框（保留用户偏好的搜索字段勾选）
+   * 重置全部常规筛选与关键词（保留搜索字段偏好）
    */
   public resetAllFilters(): void {
     store.filters.qtype = 'all';
@@ -262,7 +252,7 @@ class QuizBusinessController {
    * -------------------------------------------------------------------------- */
 
   /**
-   * 跳转至活动列表中的指定索引，自动记录顺序刷题断点并执行 O(1) 答题卡增量刷新
+   * 跳转至活动列表指定索引并执行 O(1) 答题卡增量更新
    */
   public jumpTo(targetIndex: number): void {
     const list = store.filteredQuestions;
@@ -280,7 +270,6 @@ class QuizBusinessController {
     store.currentOptionView = [];
     store.currentOptionViewQid = null;
 
-    // 顺序全库无筛选状态下，自动保存断点位置
     const q = list[safeIdx];
     if (
       q &&
@@ -300,7 +289,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 切换会话主模式（顺序刷题 / 随机刷题 / 模拟考试）
+   * 切换会话主模式（顺序 / 随机 / 模拟考试）
    */
   public async switchSessionMode(targetMode: SessionMode): Promise<void> {
     if (targetMode === 'exam') {
@@ -311,7 +300,7 @@ class QuizBusinessController {
     if (store.sessionMode === 'exam' && store.exam.active && !store.exam.submitted) {
       const ok = await FeedbackUI.confirm({
         title: '退出模拟考试',
-        message: '当前模拟考试尚未交卷，退出后本次临时答卷将不会被计分保存，确定退出吗？',
+        message: '当前考试尚未交卷，退出后本次临时答卷不会计分保存，是否确认退出？',
         confirmText: '确认退出',
         danger: true
       });
@@ -333,36 +322,29 @@ class QuizBusinessController {
   }
 
   /**
-   * 自由切换「做题模式」与「背题模式」
-   * 核心保证：严格不改动 filteredQuestions 序列与 currentIndex，当前屏幕显示的题目 100% 不变！
+   * 自由切换「做题模式」与「背题模式」，严格保持当前显示的题目不变
    */
   public switchViewMode(targetView: StudyViewMode): void {
     if (store.viewMode === targetView) return;
 
-    // 模拟考试尚未交卷前禁止切入背题模式，防止误触泄露答案破坏考试真实性
     if (store.sessionMode === 'exam' && !store.exam.submitted && targetView === 'recite') {
-      FeedbackUI.toast('模拟考试答题期间不可开启背题模式，交卷后可直接查看全部答案与解析', 'warning', 2800);
+      FeedbackUI.toast('模拟考试交卷前不可开启背题模式', 'warning', 2200);
       return;
     }
 
     this.cancelAutoJump();
     store.viewMode = targetView;
     store.multiTempSet.clear();
-    // 切换视图时重置当前题选项乱序视图，保证背题模式与标准解析选项字母完全对应
     store.currentOptionView = [];
     store.currentOptionViewQid = null;
 
     Renderer.renderModeAndViewTabs();
     Renderer.renderQuestion();
-    FeedbackUI.toast(
-      targetView === 'recite' ? '📖 已切换至背题模式（当前题目保持不变）' : '✏️ 已切换至做题模式（当前题目保持不变）',
-      'info',
-      1500
-    );
+    FeedbackUI.toast(targetView === 'recite' ? '已切换至背题模式' : '已切换至做题模式', 'info', 1300);
   }
 
   /**
-   * 一键在「做题模式」与「背题模式」之间反转（供快捷键 B 与移动端快捷按钮调用）
+   * 快捷翻转「做题 / 背题」视图
    */
   public toggleViewMode(): void {
     const nextView: StudyViewMode = store.viewMode === 'practice' ? 'recite' : 'practice';
@@ -370,25 +352,20 @@ class QuizBusinessController {
   }
 
   /* --------------------------------------------------------------------------
-   * 四、作答判题、重做、收藏与个人笔记（全自动实时保存）
+   * 四、作答判题、重做、收藏与笔记（全自动持久化）
    * -------------------------------------------------------------------------- */
 
   /**
-   * 处理用户点击选项或键盘选答
-   * @param optKey 选项逻辑键（单选/多选为 A~F，判断为 正确/错误）
+   * 处理选项点击或键盘选答
    */
   public handleOptionSelect(optKey: string): void {
     const q = store.getCurrentQuestion();
     if (!q) return;
 
-    // 背题模式下选项只读展示
     if (store.viewMode === 'recite') return;
-    // 已交卷的模拟考试只读复盘
     if (store.sessionMode === 'exam' && store.exam.submitted) return;
-    // 普通练习模式下已答题目防止误触覆盖（如需重刷请点「重做」）
     if (store.sessionMode !== 'exam' && store.userState.records[q.id]) return;
 
-    // 多选题处理
     if (q.isMulti) {
       if (store.sessionMode === 'exam') {
         const curSet = new Set((store.exam.answers[q.id] || '').split('').filter(Boolean));
@@ -405,13 +382,11 @@ class QuizBusinessController {
       return;
     }
 
-    // 单选与判断题：模拟考试模式
     if (store.sessionMode === 'exam') {
       store.exam.answers[q.id] = optKey;
       Renderer.updateCardCell(store.currentIndex, false);
       Renderer.renderQuestion();
 
-      // 考试模式下若用户开启了自动跳题，单选/判断作答后自动丝滑切至下一题
       if (store.settings.autoNextOnCorrect && store.currentIndex < store.filteredQuestions.length - 1) {
         this.cancelAutoJump();
         const curIdx = store.currentIndex;
@@ -426,18 +401,17 @@ class QuizBusinessController {
       return;
     }
 
-    // 单选与判断题：普通练习模式即时判题并自动保存
     this.commitPracticeAnswer(q, optKey);
   }
 
   /**
-   * 提交多选题已选答案
+   * 确认提交多选题已勾选答案
    */
   public confirmMultiChoice(): void {
     const q = store.getCurrentQuestion();
     if (!q || !q.isMulti) return;
     if (store.multiTempSet.size === 0) {
-      FeedbackUI.toast('请先至少勾选一个选项再提交', 'warning', 1800);
+      FeedbackUI.toast('请先选择至少一个选项', 'warning', 1800);
       return;
     }
     const userAns = Array.from(store.multiTempSet).sort().join('');
@@ -446,7 +420,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 结算练习模式答案：更新连对、错题本、自动落盘、局部重绘与调度自动跳题
+   * 结算练习模式答案并实时落盘保存
    */
   private commitPracticeAnswer(q: NormalizedQuestion, userAns: string): void {
     const isCorrect = userAns === q.answer;
@@ -463,14 +437,13 @@ class QuizBusinessController {
       }
       if (store.settings.autoRemoveWrong && store.wrongSet.has(q.id)) {
         store.wrongSet.delete(q.id);
-        FeedbackUI.toast('本题已答对，自动移出错题本', 'success', 1600);
+        FeedbackUI.toast('已答对，自动移出错题本', 'success', 1500);
       }
     } else {
       store.userState.currentStreak = 0;
       store.wrongSet.add(q.id);
     }
 
-    // 自动保存做题记录
     store.persistUserState();
     Renderer.renderStats();
     Renderer.updateCardCell(store.currentIndex, false);
@@ -482,7 +455,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 清除当前单题作答记录并立刻重做（自动同步保存）
+   * 清除单题作答记录并重新作答
    */
   public redoCurrentQuestion(): void {
     const q = store.getCurrentQuestion();
@@ -491,7 +464,6 @@ class QuizBusinessController {
     this.cancelAutoJump();
     delete store.userState.records[q.id];
     store.multiTempSet.clear();
-    // 若当前在背题模式点重做，自动切回做题模式方便作答
     if (store.viewMode === 'recite') {
       store.viewMode = 'practice';
       Renderer.renderModeAndViewTabs();
@@ -503,7 +475,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 切换当前题目收藏状态并自动保存
+   * 切换收藏状态并自动保存
    */
   public toggleFavorite(): void {
     const q = store.getCurrentQuestion();
@@ -511,10 +483,10 @@ class QuizBusinessController {
 
     if (store.favSet.has(q.id)) {
       store.favSet.delete(q.id);
-      FeedbackUI.toast('已取消收藏', 'info', 1400);
+      FeedbackUI.toast('已取消收藏', 'info', 1200);
     } else {
       store.favSet.add(q.id);
-      FeedbackUI.toast('已加入收藏夹 ★', 'success', 1400);
+      FeedbackUI.toast('已加入收藏', 'success', 1200);
     }
 
     store.persistUserState();
@@ -524,7 +496,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 打开或收起本题个人笔记编辑器
+   * 打开或收起个人笔记编辑器
    */
   public toggleNoteEditor(forceOpen = false): void {
     const q = store.getCurrentQuestion();
@@ -544,7 +516,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 保存当前题目个人笔记并自动持久化
+   * 保存当前题目的个人笔记并自动持久化
    */
   public saveCurrentNote(): void {
     const q = store.getCurrentQuestion();
@@ -554,10 +526,10 @@ class QuizBusinessController {
     const text = textarea.value.trim();
     if (text) {
       store.userState.notes[q.id] = text;
-      FeedbackUI.toast('个人笔记已自动保存', 'success', 1500);
+      FeedbackUI.toast('笔记已保存', 'success', 1400);
     } else {
       delete store.userState.notes[q.id];
-      FeedbackUI.toast('已清空本题笔记', 'info', 1500);
+      FeedbackUI.toast('笔记已清空', 'info', 1400);
     }
 
     store.persistUserState();
@@ -572,7 +544,7 @@ class QuizBusinessController {
    * -------------------------------------------------------------------------- */
 
   /**
-   * 按指定来源池筛选模拟考试候选题目集合
+   * 获取指定来源池的候选题目集合
    */
   public getExamCandidatePool(scope: ExamSourceScope): NormalizedQuestion[] {
     if (scope === 'unanswered') {
@@ -587,12 +559,9 @@ class QuizBusinessController {
     return store.allQuestions;
   }
 
-  /**
-   * 打开模拟考试组卷配置弹窗，并动态刷新当前抽题池各题型库存
-   */
   public openExamConfigModal(): void {
     if (store.allQuestions.length === 0) {
-      FeedbackUI.toast('当前尚未加载题库', 'warning');
+      FeedbackUI.toast('尚未加载题库', 'warning');
       return;
     }
     const pool = this.getExamCandidatePool(Renderer.getSelectedExamScope());
@@ -600,26 +569,17 @@ class QuizBusinessController {
     FeedbackUI.openModal('examConfigModal');
   }
 
-  /**
-   * 切换组卷配额方式（按题数 / 按比例）
-   */
   public setExamAllocMode(mode: ExamAllocMode): void {
     store.examAllocMode = mode;
     const pool = this.getExamCandidatePool(Renderer.getSelectedExamScope());
     Renderer.renderExamAllocationUI(pool);
   }
 
-  /**
-   * 响应抽题来源池下拉变更，实时重算各题型可用库存
-   */
   public refreshExamAllocForScope(): void {
     const pool = this.getExamCandidatePool(Renderer.getSelectedExamScope());
     Renderer.renderExamAllocationUI(pool);
   }
 
-  /**
-   * 响应某题型勾选或数值变化，更新规则并实时刷新预计抽题总数
-   */
   public updateExamTypeRule(qtype: string, patch: { enabled?: boolean; value?: number }): void {
     const rule = store.examTypeRules[qtype];
     if (!rule) return;
@@ -635,15 +595,11 @@ class QuizBusinessController {
     Renderer.updateExamAllocSummary(pool);
   }
 
-  /**
-   * 按用户自由配置的题型与数量/比例精确抽卷并启动模拟考试
-   */
   public startMockExam(): void {
     const scope = Renderer.getSelectedExamScope();
     const pool = this.getExamCandidatePool(scope);
     const allocation = Renderer.updateExamAllocSummary(pool);
 
-    // 按题型分组并在各自题型池内无偏洗牌抽取精确数量
     const byTypeMap = new Map<string, NormalizedQuestion[]>();
     pool.forEach((q) => {
       const bucket = byTypeMap.get(q.qtype);
@@ -656,12 +612,11 @@ class QuizBusinessController {
       if (targetCount <= 0) return;
       const bucket = byTypeMap.get(qtype) || [];
       if (bucket.length === 0) return;
-      const drawn = shuffle(bucket).slice(0, Math.min(targetCount, bucket.length));
-      paper.push(...drawn);
+      paper.push(...shuffle(bucket).slice(0, Math.min(targetCount, bucket.length)));
     });
 
     if (paper.length === 0) {
-      FeedbackUI.toast('抽题总数为 0，请检查已勾选的题型和数量/比例设置', 'warning', 2800);
+      FeedbackUI.toast('抽题总数为 0，请检查题型勾选与配额设置', 'warning', 2600);
       return;
     }
 
@@ -674,7 +629,6 @@ class QuizBusinessController {
     this.cancelAutoJump();
 
     store.sessionMode = 'exam';
-    // 开始模拟考试时强制切回做题视图
     store.viewMode = 'practice';
     store.exam = {
       active: true,
@@ -696,7 +650,7 @@ class QuizBusinessController {
 
     const statusText = Renderer.getEl('examStatusText');
     if (statusText) {
-      statusText.textContent = `📝 模拟考试进行中（共 ${paper.length} 题，${passScore} 分及格）`;
+      statusText.textContent = `模拟考试进行中（共 ${paper.length} 题，${passScore} 分及格）`;
     }
 
     if (durationMin > 0) {
@@ -713,12 +667,9 @@ class QuizBusinessController {
     }
 
     this.rebuildFilteredList();
-    FeedbackUI.toast(`模拟试卷生成完毕（共 ${paper.length} 题），祝考试顺利！`, 'success', 2600);
+    FeedbackUI.toast(`试卷已生成，共 ${paper.length} 题`, 'success', 2000);
   }
 
-  /**
-   * 停止考试倒计时定时器
-   */
   public stopExamTimer(): void {
     if (store.exam.timerHandle !== null) {
       window.clearInterval(store.exam.timerHandle);
@@ -726,9 +677,6 @@ class QuizBusinessController {
     }
   }
 
-  /**
-   * 交卷评分、自动同步错题与做题记录并弹出成绩报告
-   */
   public async submitMockExam(isTimeout = false): Promise<void> {
     if (!store.exam.active || store.exam.submitted) return;
 
@@ -737,8 +685,8 @@ class QuizBusinessController {
 
     if (!isTimeout && answeredCount < total) {
       const ok = await FeedbackUI.confirm({
-        title: '确认提前交卷',
-        message: `您还有 ${total - answeredCount} 道题目未作答，确定现在交卷评分吗？`,
+        title: '确认交卷',
+        message: `尚有 ${total - answeredCount} 道题未作答，确认现在交卷评分吗？`,
         confirmText: '立即交卷'
       });
       if (!ok) return;
@@ -765,7 +713,6 @@ class QuizBusinessController {
       }
       byType.set(q.qtype, bucket);
 
-      // 自动合并写入长期学习记录
       store.userState.records[q.id] = {
         userAns: uAns,
         isCorrect: isRight,
@@ -782,7 +729,7 @@ class QuizBusinessController {
     Renderer.getEl('btnShowReport')?.classList.remove('hidden');
     const statusText = Renderer.getEl('examStatusText');
     if (statusText) {
-      statusText.innerHTML = `${passed ? '🎉 考试合格' : '📌 暂未及格'}！得分 <strong>${score} 分</strong>（对 ${totalCorrect}/${total} 题）`;
+      statusText.innerHTML = `${passed ? '成绩合格' : '未达及格线'} · 得分 <strong>${score} 分</strong>（对 ${totalCorrect}/${total} 题）`;
     }
 
     Renderer.renderExamReport({
@@ -801,15 +748,12 @@ class QuizBusinessController {
     Renderer.renderQuestion();
   }
 
-  /**
-   * 交卷后一键仅复盘本次模拟考中的错题
-   */
   public reviewExamWrongOnly(): void {
     const wrongList = store.exam.questions.filter(
       (q) => (store.exam.answers[q.id] || '') !== q.answer
     );
     if (wrongList.length === 0) {
-      FeedbackUI.toast('🎉 本次模拟考试全部答对，没有错题！', 'success');
+      FeedbackUI.toast('本次模拟考试全部答对，无错题', 'success');
       FeedbackUI.closeModal('examReportModal');
       return;
     }
@@ -818,16 +762,13 @@ class QuizBusinessController {
     store.currentIndex = 0;
     FeedbackUI.closeModal('examReportModal');
     this.rebuildFilteredList();
-    FeedbackUI.toast(`已切入本次错题复盘（共 ${wrongList.length} 题）`, 'info');
+    FeedbackUI.toast(`已切换至本次错题复盘（共 ${wrongList.length} 题）`, 'info');
   }
 
   /* --------------------------------------------------------------------------
    * 六、题库导入合并、纯净独立包打包、进度备份与清理
    * -------------------------------------------------------------------------- */
 
-  /**
-   * 导入并自动合并去重一个或多个 JSON 题库文件
-   */
   public async importQuestionFiles(files: FileList | null): Promise<void> {
     if (store.isEmbeddedLocked) {
       FeedbackUI.toast('当前为内嵌题库纯净版，不支持导入或修改题库', 'warning');
@@ -839,16 +780,14 @@ class QuizBusinessController {
     const { questions, okFiles, failedFiles } = await IOService.parseQuestionFiles(files);
 
     if (okFiles === 0) {
-      FeedbackUI.toast(`导入失败：${failedFiles.join('；')}`, 'error', 4200);
+      FeedbackUI.toast(`导入失败：${failedFiles.join('；')}`, 'error', 4000);
       return;
     }
 
-    // 将历史已加载题库与新导入文件合并后统一标准化并按 ID 去重
     store.allQuestions = normalizeQuestions([...store.allQuestions, ...questions]);
     const saved = await StorageService.saveBank(store.allQuestions);
     const netAdded = store.allQuestions.length - prevTotal;
 
-    // 题库变更后清空旧模拟组卷缓存规则以便重新按新题型初始化
     store.examTypeRules = {};
 
     Renderer.renderWorkspaceVisibility(true);
@@ -858,48 +797,39 @@ class QuizBusinessController {
 
     if (failedFiles.length > 0) {
       FeedbackUI.toast(
-        `成功导入 ${okFiles} 个文件（当前共 ${store.allQuestions.length} 题），失败：${failedFiles.join('，')}`,
+        `已导入 ${okFiles} 个文件（共 ${store.allQuestions.length} 题），失败：${failedFiles.join('，')}`,
         'warning',
-        4500
+        4200
       );
     } else if (!saved) {
       FeedbackUI.toast(
-        `已载入 ${store.allQuestions.length} 题（本地存储受限，建议点击“打包独立HTML”离线保存）`,
+        `已载入 ${store.allQuestions.length} 题（本地存储受限，建议打包独立 HTML 保存）`,
         'warning',
-        4000
+        3800
       );
     } else {
       FeedbackUI.toast(
-        `导入成功！净新增 ${netAdded} 题，当前题库共 ${store.allQuestions.length} 题`,
+        `导入完成，净新增 ${netAdded} 题，当前共 ${store.allQuestions.length} 题`,
         'success',
-        3000
+        2600
       );
     }
   }
 
-  /**
-   * 打包生成无导入/合并/再打包功能的纯净独立离线 HTML
-   */
   public async packStandaloneHtml(): Promise<void> {
     const res = await IOService.exportStandaloneHtml(
       store.allQuestions,
       store.settings,
       store.isEmbeddedLocked
     );
-    FeedbackUI.toast(res.message, res.level, res.ok ? 3600 : 4800);
+    FeedbackUI.toast(res.message, res.level, res.ok ? 3200 : 4500);
   }
 
-  /**
-   * 导出做题进度与笔记备份
-   */
   public exportProgress(): void {
     IOService.exportProgressBackup(store.userState, store.settings);
-    FeedbackUI.toast('做题进度、错题本与笔记备份文件已下载', 'success');
+    FeedbackUI.toast('进度与笔记备份已下载', 'success');
   }
 
-  /**
-   * 恢复进度与笔记备份文件
-   */
   public async importProgressFile(file: File | undefined): Promise<void> {
     if (!file) return;
     try {
@@ -920,15 +850,12 @@ class QuizBusinessController {
         Renderer.renderStats();
         this.rebuildFilteredList();
       }
-      FeedbackUI.toast('刷题进度、错题本与笔记已成功恢复！', 'success');
+      FeedbackUI.toast('刷题进度与笔记已恢复', 'success');
     } catch {
-      FeedbackUI.toast('进度备份文件格式无效，请确认是否选择了正确的备份 JSON', 'error');
+      FeedbackUI.toast('备份文件格式无效，请检查所选文件', 'error');
     }
   }
 
-  /**
-   * 导出错题本为可打印讲义
-   */
   public exportWrongBookTxt(): void {
     const exportedCount = IOService.exportWrongBookText(
       store.allQuestions,
@@ -936,19 +863,16 @@ class QuizBusinessController {
       store.userState.notes
     );
     if (exportedCount === 0) {
-      FeedbackUI.toast('当前错题本为空，暂无错题可导出', 'info');
+      FeedbackUI.toast('当前错题本为空', 'info');
     } else {
-      FeedbackUI.toast(`已导出 ${exportedCount} 道错题打印复习讲义`, 'success');
+      FeedbackUI.toast(`已导出 ${exportedCount} 道错题打印讲义`, 'success');
     }
   }
 
-  /**
-   * 清空做题记录与错题本（保留收藏与笔记）
-   */
   public async resetPracticeRecords(): Promise<void> {
     const ok = await FeedbackUI.confirm({
       title: '清空做题记录',
-      message: '确定要清空所有历史作答记录、连对计数和错题本吗？（个人收藏夹与学习笔记将被保留）',
+      message: '确认清空所有历史作答记录、连对计数和错题本吗？（个人收藏夹与笔记将被保留）',
       confirmText: '确认清空',
       danger: true
     });
@@ -970,18 +894,15 @@ class QuizBusinessController {
     FeedbackUI.toast('已清空做题记录与错题本', 'info');
   }
 
-  /**
-   * 清空本地缓存的题库（纯净独立版禁止此操作）
-   */
   public async clearLocalBank(): Promise<void> {
     if (store.isEmbeddedLocked) {
       FeedbackUI.toast('内嵌题库纯净版不支持清空题库', 'warning');
       return;
     }
     const ok = await FeedbackUI.confirm({
-      title: '清空本地缓存题库',
-      message: '确定要彻底删除浏览器中缓存的题库数据吗？删除后需要重新导入 JSON 文件才能刷题。',
-      confirmText: '彻底清空',
+      title: '清空本地题库',
+      message: '确认删除浏览器中缓存的题库数据吗？删除后需重新导入 JSON 文件。',
+      confirmText: '确认清空',
       danger: true
     });
     if (!ok) return;
@@ -996,7 +917,7 @@ class QuizBusinessController {
 
     FeedbackUI.closeModal('settingsModal');
     Renderer.renderWorkspaceVisibility(false);
-    FeedbackUI.toast('本地缓存题库已清空', 'info');
+    FeedbackUI.toast('本地题库已清空', 'info');
   }
 }
 
