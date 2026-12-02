@@ -1,11 +1,21 @@
 /**
  * ============================================================================
  * 文件路径：src/core/controller.ts
- * 模块职责：核心业务流程控制器（自动保存、自由搜索、无损背题切换与多题型组卷）
+ * 模块职责：核心业务流程控制器（自动保存、不干扰当前题的自由检索、稳定随机与组卷）
  * ----------------------------------------------------------------------------
- * 本轮优化说明：
- * 全面清理所有交互提示中的 Emoji 与浮夸感叹文案，统一为克制、准确、专业的产品提示语，
- * 同时完整保留自动落盘、自由搜索范围、做题/背题无损切题与最大余额法模拟组卷能力。
+ * 本轮核心缺陷修复与行为契约：
+ * 1. 搜索范围与搜索关键词绝对不改变右侧当前题目：
+ *    - 无论搜索框有词还是无词，勾选/取消「题干/选项/官方解析/AI解析/笔记」搜索范围，
+ *      或输入/修改/清空搜索关键词，均严格锁定 store.activeQuestionId 不变；
+ *    - 不会重置当前题的乱序选项视图（currentOptionView）或未提交的多选临时勾选；
+ *    - 左侧答题卡实时反映最新检索结果，用户主动点击左侧题号或翻页时才切入目标题。
+ * 2. 随机模式严格按需触发：
+ *    - 仅当用户主动点击「随机」标签（switchSessionMode('random')）时，才调用
+ *      store.regenerateRandomOrder() 重新洗牌并将当前题切换至新随机序列的第 1 题；
+ *    - 处于随机模式期间调整任何搜索或筛选，均复用已有稳定随机权重，绝不意外跳题。
+ * 3. 新增统一翻页方法 stepQuestion(delta)：
+ *    - 当右侧当前题暂不在左侧检索结果中（currentIndex === -1）时，点击「下一题」
+ *      顺滑切入检索结果第 1 题，点击「上一题」切入最后 1 题，零越界异常。
  * ============================================================================
  */
 
@@ -27,19 +37,29 @@ import { Renderer } from '../ui/renderer';
 import { shuffle, tokenizeKeyword } from '../utils/helpers';
 
 export interface RebuildListOptions {
-  /** 重建筛选列表后尽量保持停留在指定题目 ID 上 */
+  /**
+   * 严格保持右侧当前显示的题目不变（用于搜索关键词变化、搜索范围调整）：
+   * 即使当前题不再命中新的检索结果，也绝不切换右侧题目、不清空选项视图与多选勾选。
+   */
+  keepActiveQuestion?: boolean;
+  /**
+   * 尽量保持停留在指定题目 ID 上（用于常规题型/分类/状态筛选或切回顺序模式）：
+   * 若该题仍在筛选结果中则维持不变，否则自然切换至新列表第 1 题。
+   */
   preserveQuestionId?: string | null;
   /** 顺序全库无筛选时是否恢复历史断点位置 */
   restoreLastSeq?: boolean;
+  /** 是否由用户明确触发了「随机」重排（仅此场景会强制重洗牌并切换至新随机第 1 题） */
+  forceReshuffle?: boolean;
 }
 
 class QuizBusinessController {
   /* --------------------------------------------------------------------------
-   * 一、自动跳题定时器生命周期管理
+   * 一、自动跳转定时器生命周期管理
    * -------------------------------------------------------------------------- */
 
   /**
-   * 取消正在倒计时的「答对自动跳转下一题」任务，防止手动切题时发生连跳
+   * 取消正在倒计时的「答对自动跳转下一题」定时任务，防止手动切题时发生连跳
    */
   public cancelAutoJump(): void {
     if (store.autoJumpTimer !== null) {
@@ -50,14 +70,19 @@ class QuizBusinessController {
   }
 
   /**
-   * 做题模式下回答正确后按用户设定延迟自动切换至下一题
+   * 做题模式下回答正确后按用户设定延迟自动跳转至下一题
    */
   private scheduleAutoJumpOnCorrect(): void {
     this.cancelAutoJump();
     if (!store.settings.autoNextOnCorrect) return;
     if (store.sessionMode === 'exam' || store.viewMode === 'recite') return;
 
-    if (store.currentIndex >= store.filteredQuestions.length - 1) {
+    const listLen = store.filteredQuestions.length;
+    if (listLen === 0) return;
+
+    // 计算自动跳转的目标索引：若当前题不在检索列表中（-1），则进入结果第 1 题；否则前进一题
+    const targetIdx = store.currentIndex < 0 ? 0 : store.currentIndex + 1;
+    if (targetIdx >= listLen) {
       FeedbackUI.toast('已是当前列表最后一题', 'success', 1800);
       return;
     }
@@ -66,16 +91,17 @@ class QuizBusinessController {
     const bar = Renderer.getEl('autoJumpBar');
     const txt = Renderer.getEl('autoJumpText');
     if (txt) {
-      txt.textContent = `回答正确，${(delayMs / 1000).toFixed(1)} 秒后进入下一题`;
+      txt.textContent = `回答正确，${(delayMs / 1000).toFixed(1)} 秒后自动跳转`;
     }
     bar?.classList.remove('hidden');
 
-    const expectedIdx = store.currentIndex;
+    const expectedQid = store.activeQuestionId;
     store.autoJumpTimer = window.setTimeout(() => {
       store.autoJumpTimer = null;
       bar?.classList.add('hidden');
-      if (store.currentIndex === expectedIdx && expectedIdx < store.filteredQuestions.length - 1) {
-        this.jumpTo(expectedIdx + 1);
+      // 并发安全校验：仅当用户尚未手动离开当前题目时执行自动跳转
+      if (store.activeQuestionId === expectedQid && targetIdx < store.filteredQuestions.length) {
+        this.jumpTo(targetIdx);
       }
     }, delayMs);
   }
@@ -85,7 +111,7 @@ class QuizBusinessController {
    * -------------------------------------------------------------------------- */
 
   /**
-   * 校验单道题目是否命中用户勾选的搜索范围与全部空格分隔词条（AND 逻辑）
+   * 校验单道题目是否命中用户勾选的搜索范围与全部空格分隔词条（多词 AND 逻辑）
    */
   private matchesSearch(
     q: NormalizedQuestion,
@@ -141,14 +167,19 @@ class QuizBusinessController {
   }
 
   /**
-   * 根据当前会话模式与筛选条件重建活动题目序列并刷新视图
+   * 根据当前会话模式与筛选条件重建左侧活动题目序列，并按策略决定右侧当前题目
    */
   public rebuildFilteredList(options: RebuildListOptions = {}): void {
-    this.cancelAutoJump();
+    const prevActiveQid = store.activeQuestionId;
 
+    // 模拟考试模式：严格使用考试试卷序列
     if (store.sessionMode === 'exam') {
+      this.cancelAutoJump();
       store.filteredQuestions = store.exam.questions;
-      store.currentIndex = Math.min(store.currentIndex, Math.max(0, store.filteredQuestions.length - 1));
+      const safeIdx = Math.max(0, Math.min(store.currentIndex, store.filteredQuestions.length - 1));
+      store.currentIndex = store.filteredQuestions.length > 0 ? safeIdx : -1;
+      store.activeQuestionId =
+        store.currentIndex >= 0 ? store.filteredQuestions[store.currentIndex].id : null;
       Renderer.renderModeAndViewTabs();
       Renderer.renderCardGridFull();
       Renderer.renderQuestion();
@@ -158,6 +189,7 @@ class QuizBusinessController {
     const { qtype, gz, status, keyword, searchScopes } = store.filters;
     const tokens = tokenizeKeyword(keyword);
 
+    // 1. 按常规条件 + 自由搜索范围过滤题目集合
     let result = store.allQuestions.filter((q) => {
       if (qtype !== 'all' && q.qtype !== qtype) return false;
       if (gz !== 'all' && q.gz !== gz) return false;
@@ -175,40 +207,73 @@ class QuizBusinessController {
       return true;
     });
 
+    // 2. 随机模式下：仅当明确传入 forceReshuffle 时重新洗牌，否则复用既定稳定随机权重排序
     if (store.sessionMode === 'random') {
-      result = shuffle(result);
+      if (options.forceReshuffle) {
+        store.regenerateRandomOrder();
+      } else {
+        store.ensureRandomOrder();
+      }
+      result = result.slice().sort((a, b) => {
+        const rankA = store.randomOrderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const rankB = store.randomOrderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        return rankA - rankB;
+      });
     }
 
     store.filteredQuestions = result;
-    store.multiTempSet.clear();
-    store.currentOptionView = [];
-    store.currentOptionViewQid = null;
 
-    let nextIdx = 0;
-    if (options.preserveQuestionId) {
-      const keepIdx = result.findIndex((q) => q.id === options.preserveQuestionId);
-      if (keepIdx >= 0) nextIdx = keepIdx;
-    } else if (
-      options.restoreLastSeq &&
-      store.sessionMode === 'seq' &&
-      qtype === 'all' &&
-      gz === 'all' &&
-      status === 'all' &&
-      tokens.length === 0 &&
-      store.userState.lastSeqId
-    ) {
-      const savedIdx = result.findIndex((q) => q.id === store.userState.lastSeqId);
-      if (savedIdx >= 0) nextIdx = savedIdx;
+    // 3. 决定右侧展示的 activeQuestionId 与左侧高亮索引 currentIndex
+    if (options.forceReshuffle) {
+      // 用户明确触发随机：强制切换到新随机序列的第 1 题
+      this.cancelAutoJump();
+      store.currentIndex = result.length > 0 ? 0 : -1;
+      store.activeQuestionId = result.length > 0 ? result[0].id : null;
+    } else if (options.keepActiveQuestion && prevActiveQid && store.questionById.has(prevActiveQid)) {
+      // 搜索关键词或搜索范围变动：绝对锁定右侧当前题不变，仅同步其在左侧新检索结果中的位置
+      store.activeQuestionId = prevActiveQid;
+      store.currentIndex = store.findActiveIndexInFiltered();
+    } else {
+      // 常规筛选切换或初始化加载：尽量保持当前题，不在结果中时回落至断点或第 1 题
+      let nextIdx = result.length > 0 ? 0 : -1;
+      if (options.preserveQuestionId) {
+        const foundIdx = result.findIndex((q) => q.id === options.preserveQuestionId);
+        if (foundIdx >= 0) nextIdx = foundIdx;
+      } else if (
+        options.restoreLastSeq &&
+        store.sessionMode === 'seq' &&
+        qtype === 'all' &&
+        gz === 'all' &&
+        status === 'all' &&
+        tokens.length === 0 &&
+        store.userState.lastSeqId
+      ) {
+        const savedIdx = result.findIndex((q) => q.id === store.userState.lastSeqId);
+        if (savedIdx >= 0) nextIdx = savedIdx;
+      }
+      store.currentIndex = nextIdx;
+      store.activeQuestionId = nextIdx >= 0 ? result[nextIdx].id : null;
     }
 
-    store.currentIndex = nextIdx;
+    // 仅当右侧实际展示的题目 ID 发生变化时，才清理自动跳题、多选临时勾选与乱序选项缓存
+    if (store.activeQuestionId !== prevActiveQid) {
+      this.cancelAutoJump();
+      store.multiTempSet.clear();
+      store.currentOptionView = [];
+      store.currentOptionViewQid = null;
+    }
+
     Renderer.renderModeAndViewTabs();
     Renderer.renderCardGridFull();
     Renderer.renderQuestion();
   }
 
   /**
-   * 更新任意筛选条件并即时刷新题目列表
+   * 更新任意筛选或搜索条件
+   * 关键保障：
+   * - 仅调整搜索范围（searchScopes）或修改/清空搜索关键词（keyword）时，
+   *   绝对不会改变右侧当前展示的题目（keepActiveQuestion: true）；
+   * - 当搜索框为空且仅修改搜索范围时，直接持久化偏好即可，连左侧列表与右侧画面都无需重绘。
    */
   public updateFilter(patch: {
     qtype?: string;
@@ -217,7 +282,10 @@ class QuizBusinessController {
     keyword?: string;
     searchScopes?: SearchScopeKey[];
   }): void {
-    const currentQid = store.getCurrentQuestion()?.id ?? null;
+    const isStructuralFilterChange =
+      patch.qtype !== undefined || patch.gz !== undefined || patch.status !== undefined;
+    const isSearchOnlyChange =
+      !isStructuralFilterChange && (patch.keyword !== undefined || patch.searchScopes !== undefined);
 
     if (patch.qtype !== undefined) store.filters.qtype = patch.qtype;
     if (patch.gz !== undefined) store.filters.gz = patch.gz;
@@ -230,13 +298,32 @@ class QuizBusinessController {
     }
 
     Renderer.renderDynamicFilters();
-    this.rebuildFilteredList({ preserveQuestionId: currentQid });
+
+    // 极速零扰动路径：当前没有输入搜索关键词，且用户仅调整了搜索范围勾选
+    if (
+      !isStructuralFilterChange &&
+      patch.keyword === undefined &&
+      patch.searchScopes !== undefined &&
+      store.filters.keyword.trim() === ''
+    ) {
+      return;
+    }
+
+    if (isSearchOnlyChange) {
+      // 有无搜索词、调整搜索范围均严格锁定当前题目不变
+      this.rebuildFilteredList({ keepActiveQuestion: true });
+      return;
+    }
+
+    // 题型/分类/状态筛选变更：若当前题仍在新列表中则保留，否则展示新列表第 1 题
+    this.rebuildFilteredList({ preserveQuestionId: store.activeQuestionId });
   }
 
   /**
-   * 重置全部常规筛选与关键词（保留搜索字段偏好）
+   * 重置所有常规筛选条件与搜索框（保留用户勾选的搜索范围偏好与当前题焦点）
    */
   public resetAllFilters(): void {
+    const prevQid = store.activeQuestionId;
     store.filters.qtype = 'all';
     store.filters.gz = 'all';
     store.filters.status = 'all';
@@ -244,7 +331,10 @@ class QuizBusinessController {
     const searchInput = Renderer.getEl<HTMLInputElement>('searchInput');
     if (searchInput) searchInput.value = '';
     Renderer.renderDynamicFilters();
-    this.rebuildFilteredList({ restoreLastSeq: true });
+    this.rebuildFilteredList({
+      preserveQuestionId: prevQid,
+      restoreLastSeq: !prevQid
+    });
   }
 
   /* --------------------------------------------------------------------------
@@ -252,44 +342,68 @@ class QuizBusinessController {
    * -------------------------------------------------------------------------- */
 
   /**
-   * 跳转至活动列表指定索引并执行 O(1) 答题卡增量更新
+   * 相对步进切题（上一题 -1 / 下一题 +1）
+   * 容错处理：当右侧当前题暂不在左侧搜索结果中（currentIndex === -1）时，
+   * 点击「下一题」平滑进入检索结果第 1 题，点击「上一题」进入最后 1 题。
+   */
+  public stepQuestion(delta: number): void {
+    const listLen = store.filteredQuestions.length;
+    if (listLen === 0) return;
+
+    if (store.currentIndex < 0) {
+      this.jumpTo(delta > 0 ? 0 : listLen - 1);
+      return;
+    }
+    this.jumpTo(store.currentIndex + delta);
+  }
+
+  /**
+   * 跳转至左侧活动列表的指定索引，同步更新右侧 activeQuestionId 并执行 O(1) 答题卡增量刷新
    */
   public jumpTo(targetIndex: number): void {
     const list = store.filteredQuestions;
     if (list.length === 0) return;
 
     const safeIdx = Math.max(0, Math.min(list.length - 1, targetIndex));
-    if (safeIdx === store.currentIndex && store.currentOptionViewQid === list[safeIdx]?.id) {
+    const targetQuestion = list[safeIdx];
+    if (!targetQuestion) return;
+
+    if (
+      safeIdx === store.currentIndex &&
+      store.activeQuestionId === targetQuestion.id &&
+      store.currentOptionViewQid === targetQuestion.id
+    ) {
       return;
     }
 
     this.cancelAutoJump();
     const prevIdx = store.currentIndex;
     store.currentIndex = safeIdx;
+    store.activeQuestionId = targetQuestion.id;
     store.multiTempSet.clear();
     store.currentOptionView = [];
     store.currentOptionViewQid = null;
 
-    const q = list[safeIdx];
+    // 顺序全库无筛选状态下自动记录断点位置
     if (
-      q &&
       store.sessionMode === 'seq' &&
       store.filters.qtype === 'all' &&
       store.filters.gz === 'all' &&
       store.filters.status === 'all' &&
       store.filters.keyword.trim() === ''
     ) {
-      store.userState.lastSeqId = q.id;
+      store.userState.lastSeqId = targetQuestion.id;
       store.persistUserState();
     }
 
-    Renderer.updateCardCell(prevIdx, false);
+    if (prevIdx >= 0) Renderer.updateCardCell(prevIdx, false);
     Renderer.updateCardCell(safeIdx, true);
     Renderer.renderQuestion();
   }
 
   /**
    * 切换会话主模式（顺序 / 随机 / 模拟考试）
+   * 规则：仅当明确触发「随机」时重新洗牌并改变当前题目；切回「顺序」保持当前题不变。
    */
   public async switchSessionMode(targetMode: SessionMode): Promise<void> {
     if (targetMode === 'exam') {
@@ -307,7 +421,9 @@ class QuizBusinessController {
       if (!ok) return;
     }
 
-    const prevQid = store.getCurrentQuestion()?.id ?? null;
+    const wasAlreadyRandom = store.sessionMode === 'random';
+    const prevQid = store.activeQuestionId;
+
     this.stopExamTimer();
     store.exam.active = false;
     store.sessionMode = targetMode;
@@ -315,9 +431,19 @@ class QuizBusinessController {
     Renderer.getEl('examBanner')?.classList.add('hidden');
     Renderer.renderModeAndViewTabs();
 
+    if (targetMode === 'random') {
+      // 用户明确触发随机：重新洗牌并切换至新随机序列的第 1 题
+      this.rebuildFilteredList({ forceReshuffle: true });
+      if (wasAlreadyRandom && store.filteredQuestions.length > 1) {
+        FeedbackUI.toast('已重新随机排序题目', 'info', 1400);
+      }
+      return;
+    }
+
+    // 切回顺序刷题：保持当前展示题目不变（若无当前题则恢复顺序断点）
     this.rebuildFilteredList({
-      preserveQuestionId: targetMode === 'seq' ? prevQid : null,
-      restoreLastSeq: targetMode === 'seq' && !prevQid
+      preserveQuestionId: prevQid,
+      restoreLastSeq: !prevQid
     });
   }
 
@@ -372,7 +498,7 @@ class QuizBusinessController {
         if (curSet.has(optKey)) curSet.delete(optKey);
         else curSet.add(optKey);
         store.exam.answers[q.id] = Array.from(curSet).sort().join('');
-        Renderer.updateCardCell(store.currentIndex, false);
+        if (store.currentIndex >= 0) Renderer.updateCardCell(store.currentIndex, false);
         Renderer.renderQuestion();
       } else {
         if (store.multiTempSet.has(optKey)) store.multiTempSet.delete(optKey);
@@ -384,10 +510,10 @@ class QuizBusinessController {
 
     if (store.sessionMode === 'exam') {
       store.exam.answers[q.id] = optKey;
-      Renderer.updateCardCell(store.currentIndex, false);
+      if (store.currentIndex >= 0) Renderer.updateCardCell(store.currentIndex, false);
       Renderer.renderQuestion();
 
-      if (store.settings.autoNextOnCorrect && store.currentIndex < store.filteredQuestions.length - 1) {
+      if (store.settings.autoNextOnCorrect && store.currentIndex >= 0 && store.currentIndex < store.filteredQuestions.length - 1) {
         this.cancelAutoJump();
         const curIdx = store.currentIndex;
         const quickDelay = Math.min(450, Number(store.settings.autoNextDelay) || 400);
@@ -420,7 +546,7 @@ class QuizBusinessController {
   }
 
   /**
-   * 结算练习模式答案并实时落盘保存
+   * 结算练习模式答案并实时自动保存
    */
   private commitPracticeAnswer(q: NormalizedQuestion, userAns: string): void {
     const isCorrect = userAns === q.answer;
@@ -446,7 +572,7 @@ class QuizBusinessController {
 
     store.persistUserState();
     Renderer.renderStats();
-    Renderer.updateCardCell(store.currentIndex, false);
+    if (store.currentIndex >= 0) Renderer.updateCardCell(store.currentIndex, false);
     Renderer.renderQuestion();
 
     if (isCorrect) {
@@ -470,7 +596,7 @@ class QuizBusinessController {
     }
     store.persistUserState();
     Renderer.renderStats();
-    Renderer.updateCardCell(store.currentIndex, false);
+    if (store.currentIndex >= 0) Renderer.updateCardCell(store.currentIndex, false);
     Renderer.renderQuestion();
   }
 
@@ -491,7 +617,7 @@ class QuizBusinessController {
 
     store.persistUserState();
     Renderer.renderStats();
-    Renderer.updateCardCell(store.currentIndex, false);
+    if (store.currentIndex >= 0) Renderer.updateCardCell(store.currentIndex, false);
     Renderer.renderQuestion();
   }
 
@@ -535,7 +661,7 @@ class QuizBusinessController {
     store.persistUserState();
     Renderer.getEl('noteEditorWrap')?.classList.add('hidden');
     Renderer.renderStats();
-    Renderer.updateCardCell(store.currentIndex, false);
+    if (store.currentIndex >= 0) Renderer.updateCardCell(store.currentIndex, false);
     Renderer.renderQuestion();
   }
 
@@ -543,9 +669,6 @@ class QuizBusinessController {
    * 五、高自由度多题型模拟考试组卷子系统
    * -------------------------------------------------------------------------- */
 
-  /**
-   * 获取指定来源池的候选题目集合
-   */
   public getExamCandidatePool(scope: ExamSourceScope): NormalizedQuestion[] {
     if (scope === 'unanswered') {
       return store.allQuestions.filter((q) => !store.userState.records[q.id]);
@@ -642,6 +765,10 @@ class QuizBusinessController {
       timerHandle: null
     };
     store.currentIndex = 0;
+    store.activeQuestionId = paper[0].id;
+    store.currentOptionView = [];
+    store.currentOptionViewQid = null;
+    store.multiTempSet.clear();
 
     FeedbackUI.closeModal('examConfigModal');
     Renderer.getEl('examBanner')?.classList.remove('hidden');
@@ -760,6 +887,7 @@ class QuizBusinessController {
 
     store.exam.questions = wrongList;
     store.currentIndex = 0;
+    store.activeQuestionId = wrongList[0].id;
     FeedbackUI.closeModal('examReportModal');
     this.rebuildFilteredList();
     FeedbackUI.toast(`已切换至本次错题复盘（共 ${wrongList.length} 题）`, 'info');
@@ -777,6 +905,7 @@ class QuizBusinessController {
     if (!files || files.length === 0) return;
 
     const prevTotal = store.allQuestions.length;
+    const prevActiveQid = store.activeQuestionId;
     const { questions, okFiles, failedFiles } = await IOService.parseQuestionFiles(files);
 
     if (okFiles === 0) {
@@ -784,7 +913,7 @@ class QuizBusinessController {
       return;
     }
 
-    store.allQuestions = normalizeQuestions([...store.allQuestions, ...questions]);
+    store.setQuestions(normalizeQuestions([...store.allQuestions, ...questions]));
     const saved = await StorageService.saveBank(store.allQuestions);
     const netAdded = store.allQuestions.length - prevTotal;
 
@@ -793,7 +922,10 @@ class QuizBusinessController {
     Renderer.renderWorkspaceVisibility(true);
     Renderer.renderDynamicFilters();
     Renderer.renderStats();
-    this.rebuildFilteredList({ restoreLastSeq: prevTotal === 0 });
+    this.rebuildFilteredList({
+      preserveQuestionId: prevActiveQid,
+      restoreLastSeq: prevTotal === 0
+    });
 
     if (failedFiles.length > 0) {
       FeedbackUI.toast(
@@ -848,7 +980,7 @@ class QuizBusinessController {
       if (store.allQuestions.length > 0) {
         Renderer.renderDynamicFilters();
         Renderer.renderStats();
-        this.rebuildFilteredList();
+        this.rebuildFilteredList({ keepActiveQuestion: true });
       }
       FeedbackUI.toast('刷题进度与笔记已恢复', 'success');
     } catch {
@@ -890,7 +1022,7 @@ class QuizBusinessController {
     store.persistUserState();
 
     Renderer.renderStats();
-    this.rebuildFilteredList();
+    this.rebuildFilteredList({ keepActiveQuestion: true });
     FeedbackUI.toast('已清空做题记录与错题本', 'info');
   }
 
@@ -910,8 +1042,11 @@ class QuizBusinessController {
     this.stopExamTimer();
     this.cancelAutoJump();
     await StorageService.clearBank();
-    store.allQuestions = [];
+    store.setQuestions([]);
     store.filteredQuestions = [];
+    store.activeQuestionId = null;
+    store.currentIndex = -1;
+    store.randomOrderMap.clear();
     store.examTypeRules = {};
     store.sessionMode = 'seq';
 

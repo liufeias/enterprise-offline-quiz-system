@@ -8,7 +8,9 @@
   <title>题库练习</title>
 </head>
 <body>
-  <!-- 顶部极简导航栏（单行紧凑高度，释放最大题目阅读区） -->
+  <!-- ========================================================================
+       顶部极简导航栏：桌面端 48px / 移动端 44px，单行紧凑呈现，最大化题目阅读视野
+       ======================================================================== -->
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -27,7 +29,7 @@
       </div>
 
       <div class="topbar-actions">
-        <!-- 标记 data-hide-when-embedded="true" 的节点在打包纯净独立 HTML 时会被物理移除 -->
+        <!-- 标记 data-hide-when-embedded="true" 的节点在打包纯净独立离线 HTML 时会被物理移除 -->
         <button class="btn btn-ghost btn-sm" id="btnImportTop" data-hide-when-embedded="true" type="button" title="导入或合并 JSON 题库">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -55,7 +57,7 @@
           <span>字号</span>
         </button>
 
-        <button class="btn btn-ghost btn-sm" id="btnQuickTheme" type="button" title="切换明亮、护眼或暗夜主题" aria-label="切换主题">
+        <button class="btn btn-ghost btn-sm" id="btnQuickTheme" type="button" title="切换浅色、护眼或暗夜主题" aria-label="切换主题">
           <span id="quickThemeIcon" class="icon-slot">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
@@ -73,7 +75,7 @@
         </button>
       </div>
     </div>
-    <!-- 顶部极细掌握度进度条 -->
+    <!-- 顶部极细整体进度指示条 -->
     <div class="topbar-progress" aria-hidden="true">
       <div class="topbar-progress-fill" id="topbarProgressFill"></div>
     </div>
@@ -199,7 +201,7 @@
             </button>
           </div>
 
-          <!-- 自由多选搜索范围 -->
+          <!-- 自由多选搜索范围（无搜索词时勾选不会扰动右侧当前题目） -->
           <div class="search-scope-panel">
             <div class="search-scope-title">搜索范围（可多选）</div>
             <div id="searchScopeGroup" class="scope-chip-group">
@@ -235,7 +237,7 @@
 
     <!-- 右侧沉浸式主答题工作区 -->
     <section id="workspaceCard" class="panel workspace" aria-label="答题主区域">
-      <!-- 紧凑单行模式栏：移动端仅保留模式分段与自动下一题，背题切换收纳至底部操控坞 -->
+      <!-- 紧凑单行模式栏：移动端仅保留模式分段与自动跳转开关，背题切换收纳至底部操控坞 -->
       <div class="workspace-toolbar">
         <div class="segmented-tabs" id="modeTabs" role="tablist" aria-label="刷题顺序模式">
           <button class="seg-tab active" data-mode="seq" type="button" role="tab">顺序</button>
@@ -244,7 +246,7 @@
         </div>
 
         <div class="toolbar-right">
-          <!-- 桌面端显示做题/背题分段开关；移动端由底部操控坞一键切换，节省垂直空间 -->
+          <!-- 桌面端显示做题/背题分段开关；移动端由底部操控坞一键切换，释放垂直空间 -->
           <div class="segmented-tabs view-switch hide-mobile" id="viewModeToggle" role="tablist" aria-label="做题与背题视图切换">
             <button class="seg-tab active" data-view="practice" type="button" role="tab" title="做题模式（快捷键 B）">
               <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -262,7 +264,7 @@
 
           <label class="switch-wrap" title="答对后自动跳转至下一题">
             <input type="checkbox" class="switch-input" id="quickAutoNextToggle" />
-            <span class="switch-text">自动下题</span>
+            <span class="switch-text">自动跳转</span>
           </label>
         </div>
       </div>
@@ -294,7 +296,7 @@
 
       <!-- 当前题目内容区 -->
       <div id="questionContainer" class="question-container">
-        <!-- 紧凑单行题目元信息栏（手机端操作按钮自动转为精致图标键，永不折行占高度） -->
+        <!-- 紧凑单行题目元信息栏（手机端操作按钮自动转为精致图标键，绝不折行占高度） -->
         <div class="q-meta">
           <div class="q-badges">
             <span id="qTypeTag" class="tag tag-single">单选</span>
@@ -543,22 +545,12 @@
           </select>
         </div>
 
-        <!-- 数据导入导出与清理区 -->
+        <!-- 数据导入导出与清理区：按业务成对排列并配合 CSS 自适应跨列规则，
+             确保标准版（4+2）与纯净离线独立版（3+1）均无任何右侧缺口与不对称问题 -->
         <div class="settings-data-block">
           <div class="settings-section-title">数据导出与备份</div>
+          <!-- 常规数据操作组：首行固定为「备份/恢复」对称对，次行在独立版自动满宽展示「导出错题讲义」 -->
           <div class="settings-btn-grid">
-            <button class="btn" id="btnPackModal" data-hide-when-embedded="true" type="button">
-              <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
-              </svg>
-              <span>打包独立 HTML</span>
-            </button>
-            <button class="btn" id="btnExportWrongTxt" type="button">
-              <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/>
-              </svg>
-              <span>导出错题讲义</span>
-            </button>
             <button class="btn" id="btnExportProgress" type="button">
               <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
@@ -571,8 +563,21 @@
               </svg>
               <span>恢复进度与笔记</span>
             </button>
+            <button class="btn" id="btnExportWrongTxt" type="button">
+              <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/>
+              </svg>
+              <span>导出错题讲义</span>
+            </button>
+            <button class="btn" id="btnPackModal" data-hide-when-embedded="true" type="button">
+              <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+              </svg>
+              <span>打包独立 HTML</span>
+            </button>
           </div>
-          <div class="settings-btn-grid" style="margin-top: 8px;">
+          <!-- 高危数据清理区：标准版 2 项并排；独立版移除清空题库后剩余 1 项自动跨满整行 -->
+          <div class="settings-btn-grid settings-btn-grid--danger">
             <button class="btn btn-danger-outline" id="btnResetRecords" type="button">
               <svg class="icon-svg icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>

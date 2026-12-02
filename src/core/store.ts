@@ -1,18 +1,23 @@
 /**
  * ============================================================================
  * 文件路径：src/core/store.ts
- * 模块职责：集中式应用状态仓库与自动保存调度中心
+ * 模块职责：集中式应用状态仓库、O(1) 题目索引与稳定随机序列管理中心
  * ----------------------------------------------------------------------------
- * 核心架构与生产级保证：
- * 1. 单一可信数据源（Single Source of Truth）：集中托管全量题库、筛选结果序列、
- *    会话主模式（顺序/随机/模拟考）、独立视图模式（做题/背题）、模拟组卷规则及
- *    实时考试会话，避免多模块间状态漂移。
- * 2. 高性能索引结构：内置 O(1) 错题与收藏 Set（wrongSet / favSet），支撑数千题
- *    规模下的即时筛选、状态切换与答题卡局部增量刷新。
- * 3. 无感实时自动保存：每次答题、收藏、记笔记、重做或断点变动均立即落盘并回传
- *    纯文本保存状态，配合顶栏独立状态圆点指示器展示，界面克制清晰。
- * 4. 纯净独立包运行期锁定：当检测到 window.__EMBEDDED_LOCKED__ === true 且内嵌
- *    题库有效时，强制置位只读标志 isEmbeddedLocked，从数据层彻底阻断导入与二次打包。
+ * 核心架构升级与生产级保证：
+ * 1. 解耦「右侧当前题目（activeQuestionId）」与「左侧筛选/检索列表（filteredQuestions）」：
+ *    - 调整搜索范围或输入/清空搜索关键词时，仅刷新左侧检索结果列表与关键词高亮，
+ *      右侧当前展示的题目、选项排列及多选临时勾选均严格保持不动。
+ *    - 通过 questionById（Map）实现 O(1) 级题目主键读取，通过 questionOrderIndex
+ *      保留每道题在全库中的原始序号，即便当前题暂不在检索结果内也能准确展示题号。
+ * 2. 稳定随机顺序映射（randomOrderMap）：
+ *    - 随机顺序仅在用户「明确触发随机模式」时通过 regenerateRandomOrder() 重新洗牌；
+ *    - 随机模式下的任何筛选、检索或范围调整均沿用既定随机顺序，杜绝误触发洗牌切题。
+ * 3. 无感实时自动保存：
+ *    - 每次答题、收藏、记笔记、重做或断点更新均立即写盘并触发 IndexedDB 异步双写，
+ *      配合顶栏状态圆点反馈落盘结果。
+ * 4. 纯净独立包运行期权限锁定：
+ *    - 当检测到 window.__EMBEDDED_LOCKED__ === true 且内嵌题库非空时，置位只读标志
+ *      isEmbeddedLocked，从状态层彻底阻断导入 JSON、清空题库与二次打包操作。
  * ============================================================================
  */
 
@@ -29,6 +34,7 @@ import type {
   UserSettings
 } from '../types/quiz';
 import { StorageService } from '../services/storage';
+import { shuffle } from '../utils/helpers';
 
 /** 自动保存状态通知回调类型定义 */
 export type SaveStatusListener = (status: 'saving' | 'saved' | 'error', label: string) => void;
@@ -40,11 +46,30 @@ class QuizAppStore {
   /** 清洗去重后的完整标准化题库数组 */
   public allQuestions: NormalizedQuestion[] = [];
 
-  /** 当前会话模式与多维筛选条件下的活动题目序列 */
+  /** O(1) 主键到题目实体的高速映射表（支撑当前题与左侧检索列表解耦） */
+  public questionById: Map<string, NormalizedQuestion> = new Map();
+
+  /** O(1) 题目 ID 到全库 0-based 原始序号的映射表 */
+  public questionOrderIndex: Map<string, number> = new Map();
+
+  /** 当前模式与多维筛选/检索条件下的左侧活动题目序列 */
   public filteredQuestions: NormalizedQuestion[] = [];
 
-  /** 当前展示题目在 filteredQuestions 中的有效索引 */
-  public currentIndex = 0;
+  /** 右侧工作台当前锁定展示的题目唯一 ID（与左侧检索列表解耦，不受搜索波动影响） */
+  public activeQuestionId: string | null = null;
+
+  /**
+   * 当前右侧题目在左侧 filteredQuestions 中的索引位置：
+   * - >= 0 表示当前题目位于左侧列表中；
+   * - -1 表示当前题目暂时不在当前搜索/检索结果中，但右侧依然保持稳定展示。
+   */
+  public currentIndex = -1;
+
+  /**
+   * 稳定随机排序权重映射表（questionId -> 随机序列排名）：
+   * 仅当用户明确点击/触发「随机」模式时重新生成，避免检索或筛选期间误洗牌。
+   */
+  public randomOrderMap: Map<string, number> = new Map();
 
   /** 会话主模式：顺序刷题（seq） / 随机刷题（random） / 模拟考试（exam） */
   public sessionMode: SessionMode = 'seq';
@@ -121,6 +146,127 @@ class QuizAppStore {
   }
 
   /**
+   * 统一更新全量题库并同步维护所有 O(1) 主键与序号索引
+   * @param questions 标准化后的完整题目数组
+   */
+  public setQuestions(questions: NormalizedQuestion[]): void {
+    this.allQuestions = questions;
+    this.questionById.clear();
+    this.questionOrderIndex.clear();
+
+    for (let i = 0; i < questions.length; i++) {
+      const q = questions[i];
+      this.questionById.set(q.id, q);
+      this.questionOrderIndex.set(q.id, i);
+    }
+
+    // 若已存在随机序列，为新合并进来的题目补充末尾随机排名，同时移除已不存在的旧 ID
+    if (this.randomOrderMap.size > 0) {
+      let maxRank = -1;
+      for (const [qid, rank] of Array.from(this.randomOrderMap.entries())) {
+        if (!this.questionById.has(qid)) {
+          this.randomOrderMap.delete(qid);
+        } else if (rank > maxRank) {
+          maxRank = rank;
+        }
+      }
+      const newlyAdded = questions.filter((q) => !this.randomOrderMap.has(q.id));
+      if (newlyAdded.length > 0) {
+        const shuffledNew = shuffle(newlyAdded);
+        shuffledNew.forEach((q) => {
+          maxRank += 1;
+          this.randomOrderMap.set(q.id, maxRank);
+        });
+      }
+    }
+
+    // 若原锁定题目已被清空移出题库，重置 activeQuestionId
+    if (this.activeQuestionId && !this.questionById.has(this.activeQuestionId)) {
+      this.activeQuestionId = null;
+      this.currentIndex = -1;
+    }
+  }
+
+  /**
+   * 生成全新的全库无偏随机排序映射表（仅在用户明确触发「随机」模式时调用）
+   */
+  public regenerateRandomOrder(): void {
+    this.randomOrderMap.clear();
+    const shuffled = shuffle(this.allQuestions);
+    for (let i = 0; i < shuffled.length; i++) {
+      this.randomOrderMap.set(shuffled[i].id, i);
+    }
+  }
+
+  /**
+   * 确保全库内每道题都具备稳定的随机排序权重（若尚未初始化则生成一次，已有则不重排）
+   */
+  public ensureRandomOrder(): void {
+    if (this.randomOrderMap.size === 0 && this.allQuestions.length > 0) {
+      this.regenerateRandomOrder();
+      return;
+    }
+    let nextRank = this.randomOrderMap.size;
+    for (let i = 0; i < this.allQuestions.length; i++) {
+      const qid = this.allQuestions[i].id;
+      if (!this.randomOrderMap.has(qid)) {
+        this.randomOrderMap.set(qid, nextRank);
+        nextRank += 1;
+      }
+    }
+  }
+
+  /**
+   * 在当前左侧 filteredQuestions 中查找右侧锁定题目（activeQuestionId）的索引
+   * @returns 命中返回 0-based 索引，不在列表中返回 -1
+   */
+  public findActiveIndexInFiltered(): number {
+    if (!this.activeQuestionId) return -1;
+    for (let i = 0; i < this.filteredQuestions.length; i++) {
+      if (this.filteredQuestions[i].id === this.activeQuestionId) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * 获取当前锁定题目在全库中的 1-based 原始序号（用于当前题不在检索列表时提供清晰题号）
+   */
+  public getActiveQuestionGlobalNumber(): number {
+    if (!this.activeQuestionId) return 1;
+    const rawIdx = this.questionOrderIndex.get(this.activeQuestionId);
+    return rawIdx !== undefined ? rawIdx + 1 : 1;
+  }
+
+  /**
+   * 安全获取右侧工作台当前正在展示的题目实体
+   * 优先通过 activeQuestionId 从主键映射中 O(1) 读取，保证与左侧检索列表彻底解耦
+   */
+  public getCurrentQuestion(): NormalizedQuestion | null {
+    if (this.sessionMode === 'exam') {
+      if (this.currentIndex >= 0 && this.currentIndex < this.exam.questions.length) {
+        return this.exam.questions[this.currentIndex];
+      }
+      if (this.activeQuestionId) {
+        return this.exam.questions.find((q) => q.id === this.activeQuestionId) ?? null;
+      }
+      return null;
+    }
+
+    if (this.activeQuestionId) {
+      const found = this.questionById.get(this.activeQuestionId);
+      if (found) return found;
+    }
+
+    if (this.currentIndex >= 0 && this.currentIndex < this.filteredQuestions.length) {
+      return this.filteredQuestions[this.currentIndex];
+    }
+
+    return null;
+  }
+
+  /**
    * 绑定顶栏自动保存状态监听回调
    */
   public setSaveStatusListener(listener: SaveStatusListener): void {
@@ -136,15 +282,7 @@ class QuizAppStore {
   }
 
   /**
-   * 安全获取当前正在展示的题目对象（空列表或越界时返回 null）
-   */
-  public getCurrentQuestion(): NormalizedQuestion | null {
-    return this.filteredQuestions[this.currentIndex] ?? null;
-  }
-
-  /**
    * 自动持久化用户学习进度（同步写入 localStorage + 异步双写 IndexedDB 镜像）
-   * 说明：配合顶栏独立圆点样式，此处只传递精简纯文本状态标签
    */
   public persistUserState(): void {
     this.userState.wrongIds = Array.from(this.wrongSet);
@@ -175,7 +313,7 @@ class QuizAppStore {
   }
 
   /**
-   * 持久化系统偏好设置（主题、字号、自动跳题开关与延迟、搜索范围等）
+   * 持久化系统偏好设置（主题、字号、自动跳转开关与延迟、搜索范围等）
    */
   public persistSettings(): void {
     StorageService.saveSettings(this.settings);

@@ -3,14 +3,11 @@
  * 文件路径：src/main.ts
  * 模块职责：应用引导主入口、全局 DOM 事件总线、移动端滑屏手势与键盘快捷键系统
  * ----------------------------------------------------------------------------
- * 核心架构与生产级保障：
- * 1. 严格分层：本入口只负责依赖装配、生命周期钩子与用户输入事件分发，
- *    不包含任何直接的 DOM 模板拼接或业务状态计算。
- * 2. 彻底清理浮夸 Emoji 提示文案，交互反馈克制、精准、专业。
- * 3. 启动期执行双端持久化校准（比对 localStorage 与 IndexedDB 镜像时间戳），
- *    并在页面切后台或关闭前绑定 visibilitychange / pagehide / beforeunload 刷盘兜底。
- * 4. 完整支持桌面全键盘快捷键（A-F / 1-6 / Y / N / Enter / ← / → / B / S / M / Esc）
- *    与移动端带垂直防误触阈值的左右滑屏切题手势。
+ * 本轮核心升级：
+ * 1. 启动加载统一调用 store.setQuestions(...)，确保 O(1) 主键索引与全库序号表完整初始化。
+ * 2. 桌面上下题按钮、移动端操控坞、键盘左右方向键与移动端左右滑屏手势全部统一接入
+ *    Controller.stepQuestion(±1)，完整兼容「当前题不在检索结果中」时的平滑切题体验。
+ * 3. 空列表题号跳转增加前置防呆提示；快捷开关提示文案统一调整为「自动跳转」。
  * ============================================================================
  */
 
@@ -36,7 +33,7 @@ import { debounce } from './utils/helpers';
 /** 移动端左右滑屏切题的最小水平位移阈值（px） */
 const SWIPE_THRESHOLD_X = 56;
 
-/** 判定为水平滑屏时允许的最大垂直偏移量（px），防止干扰上下滚动看解析 */
+/** 判定为水平滑屏时允许的最大垂直偏移量（px），防止干扰上下滚动阅读解析 */
 const SWIPE_MAX_VERTICAL_DRIFT = 46;
 
 /**
@@ -137,14 +134,14 @@ function bindAllEvents(): void {
     Controller.toggleViewMode();
   });
 
-  // 5. 工作区工具栏「答对自动下一题」快捷开关
+  // 5. 工作区工具栏「自动跳转」快捷开关
   Renderer.getEl<HTMLInputElement>('quickAutoNextToggle')?.addEventListener('change', (e: Event) => {
     const checked = (e.target as HTMLInputElement).checked;
     store.settings.autoNextOnCorrect = checked;
     store.persistSettings();
     Renderer.applyVisualPreferences();
     FeedbackUI.toast(
-      checked ? '已开启答对自动跳转下一题' : '已关闭答对自动跳转下一题',
+      checked ? '已开启答对自动跳转' : '已关闭答对自动跳转',
       'info',
       1500
     );
@@ -189,7 +186,7 @@ function bindAllEvents(): void {
     Controller.updateFilter({ keyword: '' });
   });
 
-  // 自由选择搜索哪些字段（题干 / 选项 / 官方解析 / AI 解析 / 笔记，支持任意多选组合）
+  // 自由选择搜索哪些字段（题干 / 选项 / 官方解析 / AI 解析 / 笔记，不改变右侧当前题目）
   Renderer.getEl('searchScopeGroup')?.addEventListener('change', (e: Event) => {
     const changedBox = e.target as HTMLInputElement;
     if (changedBox.type !== 'checkbox') return;
@@ -229,6 +226,10 @@ function bindAllEvents(): void {
   const executeManualJump = (): void => {
     const jumpInput = Renderer.getEl<HTMLInputElement>('jumpInput');
     if (!jumpInput) return;
+    if (store.filteredQuestions.length === 0) {
+      FeedbackUI.toast('当前列表为空，无法按题号跳转', 'warning');
+      return;
+    }
     const targetNum = parseInt(jumpInput.value, 10);
     if (Number.isNaN(targetNum) || targetNum < 1 || targetNum > store.filteredQuestions.length) {
       FeedbackUI.toast(`请输入 1 ~ ${store.filteredQuestions.length} 之间的题号`, 'warning');
@@ -251,7 +252,7 @@ function bindAllEvents(): void {
     }
   });
 
-  // 9. 单题工具、笔记、上下题切换与移动端抽屉开关
+  // 9. 单题工具、笔记、上下题统一步进导航与移动端抽屉开关
   document.getElementById('btnConfirmMulti')?.addEventListener('click', () => Controller.confirmMultiChoice());
   document.getElementById('btnCancelAutoJump')?.addEventListener('click', () => Controller.cancelAutoJump());
   document.getElementById('btnRedoSingle')?.addEventListener('click', () => Controller.redoCurrentQuestion());
@@ -263,8 +264,8 @@ function bindAllEvents(): void {
     Renderer.getEl('noteEditorWrap')?.classList.add('hidden');
   });
 
-  const goPrev = (): void => Controller.jumpTo(store.currentIndex - 1);
-  const goNext = (): void => Controller.jumpTo(store.currentIndex + 1);
+  const goPrev = (): void => Controller.stepQuestion(-1);
+  const goNext = (): void => Controller.stepQuestion(1);
   document.getElementById('btnPrevDesktop')?.addEventListener('click', goPrev);
   document.getElementById('btnNextDesktop')?.addEventListener('click', goNext);
   document.getElementById('btnPrevMobile')?.addEventListener('click', goPrev);
@@ -440,9 +441,9 @@ function bindSwipeGestures(): void {
 
       if (Math.abs(dx) >= SWIPE_THRESHOLD_X && Math.abs(dy) <= SWIPE_MAX_VERTICAL_DRIFT) {
         if (dx < 0) {
-          Controller.jumpTo(store.currentIndex + 1);
+          Controller.stepQuestion(1);
         } else {
-          Controller.jumpTo(store.currentIndex - 1);
+          Controller.stepQuestion(-1);
         }
       }
     },
@@ -475,10 +476,10 @@ function bindKeyboardShortcuts(): void {
 
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      Controller.jumpTo(store.currentIndex - 1);
+      Controller.stepQuestion(-1);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      Controller.jumpTo(store.currentIndex + 1);
+      Controller.stepQuestion(1);
     } else if (keyUpper === 'B') {
       e.preventDefault();
       Controller.toggleViewMode();
@@ -561,7 +562,7 @@ async function bootstrap(): Promise<void> {
 
   // 按优先级加载题库：内嵌独立题库 -> 本地持久化缓存 -> 引导导入页
   if (Array.isArray(window.__EMBEDDED_QUESTIONS__) && window.__EMBEDDED_QUESTIONS__.length > 0) {
-    store.allQuestions = normalizeQuestions(window.__EMBEDDED_QUESTIONS__);
+    store.setQuestions(normalizeQuestions(window.__EMBEDDED_QUESTIONS__));
     Renderer.renderWorkspaceVisibility(true);
     Renderer.renderDynamicFilters();
     Renderer.renderStats();
@@ -571,7 +572,7 @@ async function bootstrap(): Promise<void> {
 
   const cachedRawBank = await StorageService.loadBank();
   if (cachedRawBank && cachedRawBank.length > 0) {
-    store.allQuestions = normalizeQuestions(cachedRawBank);
+    store.setQuestions(normalizeQuestions(cachedRawBank));
     Renderer.renderWorkspaceVisibility(true);
     Renderer.renderDynamicFilters();
     Renderer.renderStats();
