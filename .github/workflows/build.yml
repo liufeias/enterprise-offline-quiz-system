@@ -1,0 +1,112 @@
+# ==============================================================================
+# 文件路径：.github/workflows/build.yml
+# 模块职责：企业级 GitHub Actions 自动化构建与发布流水线（Node.js 24 原生兼容版）
+# ------------------------------------------------------------------------------
+# 功能说明：
+# 1. 全面升级至 actions/checkout@v5、actions/setup-node@v5、actions/upload-artifact@v5
+#    及 Node.js 24 运行时，彻底消除 GitHub Actions 的 Node.js 20 弃用警告。
+# 2. 执行严格的 TypeScript 全量静态类型检查（npm run typecheck）。
+# 3. 同步构建两套生产级产物：
+#    - 服务器部署多文件版本（dist/ -> 同步打包为 quiz-server-multifile-dist.zip）
+#    - 支持导入 JSON 的单文件离线版本（dist-offline/index.html）
+# 4. 自动将离线单文件母版复制一份至 dist/offline-template.html，使服务器部署版本
+#    也能原生联动「打包带题库独立 HTML」功能，开箱即用。
+# 5. 自动上传双产物至 Actions Artifacts；推送 v* 版本标签时自动发布 GitHub Release。
+# ==============================================================================
+
+name: Build & Release Dual-Target Quiz System
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    name: 类型检查与双形态生产构建
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. 检出源码仓库
+        uses: actions/checkout@v5
+
+      - name: 2. 初始化 Node.js 24 运行环境
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: 3. 安装项目依赖（兼容锁文件与非锁文件仓库）
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+      - name: 4. 执行 TypeScript 严格静态类型校验
+        run: npm run typecheck
+
+      - name: 5. 构建服务器部署多文件版本 (dist/)
+        run: npm run build:server
+
+      - name: 6. 构建支持导入 JSON 的单文件离线版本 (dist-offline/)
+        run: npm run build:offline
+
+      - name: 7. 校验构建产物完整性、注入离线打包母版并归档
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # 校验服务器多文件版本与单文件离线版本的核心入口均非空存在
+          test -s dist/index.html
+          test -d dist/assets
+          test -s dist-offline/index.html
+
+          # 将单文件离线版作为母版内置到服务器部署目录，使服务器版也支持一键导出带题库独立 HTML
+          cp dist-offline/index.html dist/offline-template.html
+
+          # 将完整的服务器部署目录压缩为标准 zip 包
+          (cd dist && zip -r ../release-assets/quiz-server-multifile-dist.zip .)
+
+          # 复制并规范命名单文件离线版本 HTML（支持导入/合并 JSON 及二次打包）
+          cp dist-offline/index.html "release-assets/离线刷题系统-支持导入JSON单文件版.html"
+
+          echo "=== 双形态构建产物清单 ==="
+          ls -lh release-assets/
+
+      - name: 8. 上传服务器部署多文件版 Artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: server-multifile-dist
+          path: |
+            dist/
+            release-assets/quiz-server-multifile-dist.zip
+          retention-days: 30
+
+      - name: 9. 上传单文件离线版 Artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: offline-singlefile-html
+          path: release-assets/离线刷题系统-支持导入JSON单文件版.html
+          retention-days: 30
+
+      - name: 10. 推送版本标签时自动发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/quiz-server-multifile-dist.zip
+            release-assets/离线刷题系统-支持导入JSON单文件版.html
+

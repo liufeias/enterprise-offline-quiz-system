@@ -1,0 +1,27 @@
+{
+  "name": "enterprise-offline-quiz-system",
+  "version": "3.0.0",
+  "private": true,
+  "description": "企业级离线与服务端双形态智能刷题系统（支持多文件服务器部署与单文件离线构建）",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "typecheck": "tsc --noEmit",
+    "build:server": "tsc --noEmit && vite build",
+    "build:offline": "tsc --noEmit && cross-env BUILD_TARGET=offline vite build",
+    "build:all": "npm run build:server && npm run build:offline",
+    "preview:server": "vite preview --outDir dist --port 4173",
+    "preview:offline": "vite preview --outDir dist-offline --port 4174"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "cross-env": "^7.0.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
+

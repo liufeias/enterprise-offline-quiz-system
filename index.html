@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-font="md">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="description" content="企业级专业智能离线与在线双形态刷题系统，支持多维筛选、自由搜索、无缝背题切题与多题型模拟组卷" />
+  <title>专业级智能刷题系统</title>
+</head>
+<body>
+  <!-- 顶部全局导航栏 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">📘</div>
+        <div class="brand-text">
+          <div class="brand-title">专业级智能刷题系统</div>
+          <div class="brand-meta">
+            <span class="brand-badge" id="bankCountBadge">未加载题库</span>
+            <span class="save-indicator" id="saveIndicator" title="做题记录、错题、收藏与笔记均自动落盘保存">● 自动保存就绪</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <!-- 标记 data-hide-when-embedded="true" 的元素在打包带题库独立 HTML 时会被物理移除 -->
+        <button class="btn btn-header btn-sm" id="btnImportTop" data-hide-when-embedded="true" type="button">📂 导入/合并JSON</button>
+        <button class="btn btn-header btn-sm hide-mobile" id="btnPackTop" data-hide-when-embedded="true" type="button" disabled>📦 打包独立HTML</button>
+        <button class="btn btn-header btn-sm" id="btnSettingsTop" type="button">⚙️ 设置与数据</button>
+      </div>
+    </div>
+    <!-- 顶部极细进度条：直观反馈当前题库整体掌握进度 -->
+    <div class="topbar-progress" aria-hidden="true">
+      <div class="topbar-progress-fill" id="topbarProgressFill"></div>
+    </div>
+  </header>
+
+  <!-- 隐藏原生文件选择器 -->
+  <input type="file" id="jsonFileInput" data-hide-when-embedded="true" accept=".json,application/json" multiple class="hidden" />
+  <input type="file" id="progressFileInput" accept=".json,application/json" class="hidden" />
+
+  <!-- 非阻塞 Toast 通知挂载容器 -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" role="status"></div>
+
+  <!-- 移动端答题卡抽屉背景遮罩 -->
+  <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+  <!-- 初始空题库导入引导页（打包带题库独立 HTML 时会被物理移除） -->
+  <div id="welcomeView" class="welcome-wrapper" data-hide-when-embedded="true">
+    <div id="dropZone" class="import-card">
+      <div class="import-icon" aria-hidden="true">📚</div>
+      <h2>导入 JSON 题库开启全功能刷题体验</h2>
+      <p>
+        支持直接拖入或同时多选多个题库 JSON 文件（例如单选 568 题 + 判断 620 题 + 多选题），
+        系统将自动清洗标准化、按题目 ID 去重合并并持久存入本地 IndexedDB，完全断网可用。
+      </p>
+      <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+        <button class="btn btn-primary btn-lg" id="btnWelcomeImport" type="button">选择 JSON 题库文件</button>
+      </div>
+      <div class="import-tips">
+        <div class="import-tip-item">
+          <strong>⚡ 自动保存 &amp; 无缝背题</strong>
+          每步作答实时落盘，做题与背题模式一键切换不丢当前题目
+        </div>
+        <div class="import-tip-item">
+          <strong>🔍 多维自由检索</strong>
+          自由勾选搜索题干、选项、官方解析、AI解析或笔记，精准高亮
+        </div>
+        <div class="import-tip-item">
+          <strong>📝 智能模拟组卷</strong>
+          自由选择各题型并按自定义数量或百分比精确组卷，自动生成报告
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主刷题双栏自适应工作台 -->
+  <main id="mainView" class="app-layout hidden">
+    <!-- 左侧控制与答题卡侧边栏（移动端自动切换为左侧滑出抽屉） -->
+    <aside id="sidebarDrawer" class="panel sidebar" aria-label="学习统计、多维筛选与答题卡">
+      <div class="sidebar-header-mobile">
+        <span>📋 筛选与答题卡</span>
+        <button class="modal-close" id="btnCloseDrawer" type="button" aria-label="关闭答题卡抽屉">✕</button>
+      </div>
+
+      <div class="sidebar-body">
+        <!-- 核心数据统计仪表盘 -->
+        <section class="stats-panel" aria-label="学习统计">
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="label">已刷 / 总题数</div>
+              <div class="value" id="statProgress">0 / 0</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">练习正确率</div>
+              <div class="value text-success" id="statAccuracy">0%</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">错题本</div>
+              <div class="value text-danger" id="statWrong">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="label">收藏 / 笔记</div>
+              <div class="value text-warning" id="statFavNote">0 / 0</div>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressBarFill"></div>
+          </div>
+        </section>
+
+        <!-- 多维组合筛选与自由搜索范围控制区 -->
+        <section id="filterSection" class="filter-block" aria-label="题库筛选与检索">
+          <!-- 动态题型筛选胶囊组 -->
+          <div id="typeFilterGroup" class="pill-group"></div>
+
+          <!-- 动态工种/分类筛选下拉框（多分类时自动显示） -->
+          <select id="gzFilterSelect" class="field-select hidden" aria-label="按工种或分类筛选"></select>
+
+          <!-- 做题状态筛选胶囊组 -->
+          <div id="statusFilterGroup" class="pill-group">
+            <span class="pill active" data-status="all">全部</span>
+            <span class="pill" data-status="unanswered">未做</span>
+            <span class="pill" data-status="wrong">错题本</span>
+            <span class="pill" data-status="correct">已答对</span>
+            <span class="pill" data-status="fav">收藏</span>
+            <span class="pill" data-status="note">有笔记</span>
+          </div>
+
+          <!-- 搜索输入框与一键清空按钮 -->
+          <div class="search-box-wrap">
+            <input type="text" id="searchInput" class="field-input search-input-pad" placeholder="🔍 输入关键词检索（支持空格多词）..." autocomplete="off" />
+            <button type="button" id="btnClearSearch" class="search-clear-btn hidden" title="清空搜索关键词" aria-label="清空搜索">✕</button>
+          </div>
+
+          <!-- 自由选择搜索哪些部分（支持单选或多选任意组合） -->
+          <div class="search-scope-panel">
+            <div class="search-scope-title">搜索范围（可自由多选）：</div>
+            <div id="searchScopeGroup" class="scope-chip-group">
+              <label class="scope-chip"><input type="checkbox" value="stem" checked /><span>题干</span></label>
+              <label class="scope-chip"><input type="checkbox" value="options" checked /><span>选项</span></label>
+              <label class="scope-chip"><input type="checkbox" value="analysis" /><span>官方解析</span></label>
+              <label class="scope-chip"><input type="checkbox" value="analysisAi" /><span>AI解析</span></label>
+              <label class="scope-chip"><input type="checkbox" value="note" /><span>笔记</span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- 高性能增量更新答题卡 -->
+        <section class="card-grid-wrap" aria-label="题目导航答题卡">
+          <div class="card-grid-header">
+            <span id="filteredCountLabel">当前列表 0 题</span>
+            <div class="jump-mini">
+              <span>跳至</span>
+              <input type="number" id="jumpInput" min="1" placeholder="题号" aria-label="输入目标题号" />
+              <button class="btn btn-sm" id="btnJumpGo" type="button">跳转</button>
+            </div>
+          </div>
+          <div id="cardGrid" class="card-grid"></div>
+          <div class="legend-bar">
+            <span class="legend-item"><i class="legend-dot dot-idle"></i>未做</span>
+            <span class="legend-item"><i class="legend-dot dot-correct"></i>答对</span>
+            <span class="legend-item"><i class="legend-dot dot-wrong"></i>答错</span>
+            <span class="legend-item"><i class="legend-dot dot-fav"></i>收藏</span>
+            <span class="legend-item"><i class="legend-dot dot-note"></i>笔记</span>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- 右侧沉浸式主答题工作区 -->
+    <section id="workspaceCard" class="panel workspace" aria-label="答题主区域">
+      <!-- 顶部练习工具栏：序列模式 + 做题/背题无损自由切换 + 自动跳题与视觉快捷键 -->
+      <div class="workspace-toolbar">
+        <div class="toolbar-left">
+          <!-- 序列与考试模式切换 -->
+          <div class="segmented-tabs" id="modeTabs" role="tablist" aria-label="刷题顺序模式">
+            <button class="seg-tab active" data-mode="seq" type="button" role="tab">顺序刷题</button>
+            <button class="seg-tab" data-mode="random" type="button" role="tab">随机刷题</button>
+            <button class="seg-tab" data-mode="exam" type="button" role="tab">模拟考试</button>
+          </div>
+
+          <!-- 做题模式 / 背题模式 独立自由切换（切换后严格保持当前显示题目不变） -->
+          <div class="segmented-tabs view-switch" id="viewModeToggle" role="tablist" aria-label="做题与背题视图切换">
+            <button class="seg-tab active" data-view="practice" type="button" role="tab" title="隐藏答案自主作答 (快捷键 B 快速切换)">✏️ 做题模式</button>
+            <button class="seg-tab" data-view="recite" type="button" role="tab" title="直接展示正确答案与解析，保持当前题不变 (快捷键 B 快速切换)">📖 背题模式</button>
+          </div>
+        </div>
+
+        <div class="toolbar-right">
+          <label class="switch-wrap" title="做题模式下答对自动跳转下一题">
+            <input type="checkbox" class="switch-input" id="quickAutoNextToggle" />
+            <span>答对自动下一题</span>
+          </label>
+          <button class="btn btn-sm" id="btnQuickFont" type="button" title="快速循环切换字号大小">Aa 字号</button>
+          <button class="btn btn-sm" id="btnQuickTheme" type="button" title="快速切换明亮/护眼/暗夜主题">🎨 主题</button>
+        </div>
+      </div>
+
+      <!-- 模拟考试进行中/交卷状态横幅 -->
+      <div id="examBanner" class="exam-banner hidden">
+        <div class="exam-banner-info">
+          <span id="examStatusText">📝 模拟考试进行中</span>
+          <span id="examTimerBadge" class="exam-timer">00:00</span>
+        </div>
+        <div class="exam-banner-actions">
+          <button class="btn btn-success btn-sm" id="btnSubmitExam" type="button">交卷评分</button>
+          <button class="btn btn-primary btn-sm hidden" id="btnShowReport" type="button">查看成绩报告</button>
+          <button class="btn btn-sm" id="btnExitExam" type="button">退出考试</button>
+        </div>
+      </div>
+
+      <!-- 筛选结果为空时的友好空态页 -->
+      <div id="emptyState" class="empty-state hidden">
+        <div class="empty-state-icon" aria-hidden="true">🔎</div>
+        <div class="empty-state-title">当前筛选条件下没有匹配的题目</div>
+        <div class="empty-state-desc">请尝试放宽题型、分类或搜索范围条件，或点击下方一键重置</div>
+        <button class="btn btn-primary btn-sm" id="btnResetFilters" type="button">重置全部筛选条件</button>
+      </div>
+
+      <!-- 当前题目内容区 -->
+      <div id="questionContainer" class="question-container">
+        <div class="q-meta">
+          <div class="q-badges">
+            <span id="qTypeTag" class="tag tag-single">单选</span>
+            <span id="qGzTag" class="tag tag-gz">默认分类</span>
+            <span id="qPosText" class="q-pos-text">第 1 / 1 题</span>
+            <span id="qIdText" class="q-id-text"></span>
+            <span id="qStreakTag" class="streak-badge hidden" title="当前连续答对题数">🔥 0 连对</span>
+          </div>
+          <div class="q-tools">
+            <button class="icon-btn hidden" id="btnRedoSingle" type="button" title="清除本题作答记录重新作答">↺ 重做</button>
+            <button class="icon-btn" id="btnToggleNote" type="button" title="添加或编辑本题笔记 (快捷键 M)">📝 笔记</button>
+            <button class="icon-btn" id="btnToggleFav" type="button" title="收藏或取消收藏本题 (快捷键 S)">☆ 收藏</button>
+          </div>
+        </div>
+
+        <!-- 题干正文与配图 -->
+        <article id="qStem" class="q-stem"></article>
+        <img id="qStemImg" class="q-image hidden" alt="题干配图" />
+
+        <!-- 选项列表容器（由父容器统一事件委托） -->
+        <div id="optionsList" class="options-list" role="group" aria-label="题目选项"></div>
+
+        <!-- 多选题确认提交按钮 -->
+        <div id="multiActionWrap" class="hidden" style="margin-bottom: 16px;">
+          <button class="btn btn-primary" id="btnConfirmMulti" type="button">确认提交多选答案（Enter）</button>
+        </div>
+
+        <!-- 答对自动跳转倒计时可视化提示条 -->
+        <div id="autoJumpBar" class="autojump-bar hidden" role="status">
+          <span id="autoJumpText">✅ 回答正确！即将自动进入下一题...</span>
+          <button class="btn btn-sm" id="btnCancelAutoJump" type="button">停留在当前题</button>
+        </div>
+
+        <!-- 内联个人笔记编辑器 -->
+        <div id="noteEditorWrap" class="note-editor hidden">
+          <label for="noteTextarea" class="note-editor-label">编辑本题个人笔记（自动持久保存）：</label>
+          <textarea id="noteTextarea" class="note-textarea" placeholder="记录易错陷阱、记忆口诀、法规条款或个人理解..."></textarea>
+          <div class="note-editor-actions">
+            <button class="btn btn-sm" id="btnCancelNote" type="button">取消</button>
+            <button class="btn btn-primary btn-sm" id="btnSaveNote" type="button">保存笔记</button>
+          </div>
+        </div>
+
+        <!-- 正确答案、解析与个人笔记展示区 -->
+        <div id="answerSection" class="answer-section hidden">
+          <div class="answer-summary">
+            <div class="answer-keys">
+              <span>正确答案：<span id="ansCorrectText" class="text-success"></span></span>
+              <span id="ansUserWrap" class="hidden">你的选择：<span id="ansUserText"></span></span>
+            </div>
+            <span id="ansOrigHint" class="ans-orig-hint hidden"></span>
+          </div>
+
+          <div id="officialAnalysisCard" class="analysis-card analysis-official hidden">
+            <div class="analysis-heading"><span>📖 官方解析</span></div>
+            <div id="officialAnalysisBody" class="analysis-body"></div>
+          </div>
+
+          <div id="aiAnalysisCard" class="analysis-card analysis-ai hidden">
+            <div class="analysis-heading"><span>🤖 AI 智能解析</span></div>
+            <div id="aiAnalysisBody" class="analysis-body"></div>
+          </div>
+
+          <div id="savedNoteCard" class="analysis-card analysis-note hidden">
+            <div class="analysis-heading">
+              <span>📌 我的学习笔记</span>
+              <button class="btn btn-sm" id="btnEditNoteInline" type="button" style="padding: 2px 8px;">编辑</button>
+            </div>
+            <div id="savedNoteBody" class="analysis-body note-pre"></div>
+          </div>
+        </div>
+
+        <!-- 桌面端底部切题与快捷键引导栏 -->
+        <footer class="workspace-footer">
+          <div class="footer-nav-btns">
+            <button class="btn" id="btnPrevDesktop" type="button">⬅ 上一题</button>
+            <button class="btn btn-primary" id="btnNextDesktop" type="button">下一题 ➡</button>
+          </div>
+          <div class="footer-right-tools">
+            <span class="shortcut-hint">A-F/1-6 选答 · ←/→ 切题 · B 切换背题 · S 收藏 · M 笔记</span>
+            <button class="btn btn-sm" id="btnShowShortcuts" type="button">⌨️ 快捷键</button>
+          </div>
+        </footer>
+      </div>
+    </section>
+  </main>
+
+  <!-- 移动端底部固定操控坞 -->
+  <nav id="mobileDock" class="mobile-dock hidden" aria-label="移动端快捷导航">
+    <div class="mobile-dock-grid">
+      <button class="btn btn-sm" id="btnPrevMobile" type="button">⬅ 上题</button>
+      <button class="btn btn-sm" id="btnOpenDrawerMobile" type="button">📋 <span id="mobilePosBadge">1/1</span></button>
+      <button class="btn btn-sm" id="btnToggleViewMobile" type="button">📖 背题</button>
+      <button class="btn btn-primary btn-sm" id="btnNextMobile" type="button">下题 ➡</button>
+    </div>
+  </nav>
+
+  <!-- ========================================================================
+       模态框 1：系统设置与数据管理
+       ======================================================================== -->
+  <div id="settingsModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-box">
+      <div class="modal-header">
+        <span id="settingsModalTitle">⚙️ 系统设置与数据管理</span>
+        <button class="modal-close" data-close-modal="settingsModal" type="button" aria-label="关闭设置">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>答对后自动跳转下一题</strong>
+            <small>练习模式下回答正确自动切换至下一题，答错时自动停留看解析</small>
+          </div>
+          <input type="checkbox" class="switch-input" id="setAutoNext" />
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>自动跳转延迟时长</strong>
+            <small>设置答对后停留多久切题，兼顾节奏与视觉确认</small>
+          </div>
+          <select id="setAutoNextDelay" class="field-select setting-select">
+            <option value="300">0.3 秒（极速）</option>
+            <option value="600">0.6 秒（流畅）</option>
+            <option value="800">0.8 秒（推荐）</option>
+            <option value="1200">1.2 秒（舒适）</option>
+            <option value="2000">2.0 秒（慢速）</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>答对后自动移出错题本</strong>
+            <small>再次刷对某道历史错题时自动将其从错题本移出</small>
+          </div>
+          <input type="checkbox" class="switch-input" id="setAutoRemoveWrong" />
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>随机打乱选项顺序</strong>
+            <small>仅作用于单选与多选做题模式，防止机械记忆选项字母</small>
+          </div>
+          <input type="checkbox" class="switch-input" id="setShuffleOptions" />
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>界面视觉主题</strong>
+            <small>自由切换商务浅色、羊皮护眼或暗夜深色模式</small>
+          </div>
+          <select id="setTheme" class="field-select setting-select">
+            <option value="light">☀️ 明亮商务</option>
+            <option value="sepia">📜 羊皮护眼</option>
+            <option value="dark">🌙 暗夜深色</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>题目阅读字号</strong>
+            <small>实时缩放题干、选项与解析正文大小</small>
+          </div>
+          <select id="setFontSize" class="field-select setting-select">
+            <option value="sm">紧凑小号</option>
+            <option value="md">标准中号</option>
+            <option value="lg">舒适大号</option>
+            <option value="xl">超大字号</option>
+          </select>
+        </div>
+
+        <!-- 数据导入导出与清理区 -->
+        <div class="settings-data-block">
+          <div class="settings-section-title">学习数据便携与备份工具</div>
+          <div class="settings-btn-grid">
+            <button class="btn" id="btnPackModal" data-hide-when-embedded="true" type="button">📦 打包带题库独立HTML</button>
+            <button class="btn" id="btnExportWrongTxt" type="button">📄 导出错题打印讲义</button>
+            <button class="btn" id="btnExportProgress" type="button">💾 备份进度与笔记</button>
+            <button class="btn" id="btnImportProgress" type="button">📥 恢复进度与笔记</button>
+          </div>
+          <div class="settings-btn-grid" style="margin-top: 8px;">
+            <button class="btn btn-danger-outline" id="btnResetRecords" type="button">🗑️ 清空做题与错题记录</button>
+            <button class="btn btn-danger-outline" id="btnClearBank" data-hide-when-embedded="true" type="button">⚠️ 清空本地缓存题库</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" data-close-modal="settingsModal" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       模态框 2：高自由度模拟考试组卷配置（支持多题型勾选 + 数量/比例双模式）
+       ======================================================================== -->
+  <div id="examConfigModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="examConfigTitle">
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <span id="examConfigTitle">📝 自定义模拟考试组卷</span>
+        <button class="modal-close" data-close-modal="examConfigModal" type="button" aria-label="关闭组卷窗口">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>抽题来源池</strong>
+            <small>选择从全库、当前筛选结果、未做题或错题本中抽题</small>
+          </div>
+          <select id="examScopeSelect" class="field-select" style="width: 190px;">
+            <option value="all">全部题库</option>
+            <option value="unanswered">仅未做题目</option>
+            <option value="wrong">仅错题本题目</option>
+            <option value="filtered">当前筛选列表</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>题型配额方式</strong>
+            <small>可按各题型指定精确题数，或设定总题数按比例自动分配</small>
+          </div>
+          <div class="segmented-tabs" id="examAllocModeTabs">
+            <button type="button" class="seg-tab active" data-alloc="count">按题数设置</button>
+            <button type="button" class="seg-tab" data-alloc="ratio">按比例设置</button>
+          </div>
+        </div>
+
+        <!-- 比例模式下显示目标总题数 -->
+        <div id="examTotalCountRow" class="setting-row hidden">
+          <div class="setting-info">
+            <strong>试卷目标总题数</strong>
+            <small>系统将根据下方各题型比例权重（最大余额法）精确分配整数题数</small>
+          </div>
+          <input type="number" id="examTotalCountInput" class="field-input" style="width: 110px;" min="1" max="1000" value="100" />
+        </div>
+
+        <!-- 动态多题型选择与配额表格 -->
+        <div class="exam-alloc-panel">
+          <div class="exam-alloc-header">
+            <span>勾选参与抽题的题型并配置配额</span>
+            <span id="examAllocColLabel">抽取题数</span>
+          </div>
+          <div id="examTypeAllocList" class="exam-alloc-list"></div>
+          <div id="examAllocSummary" class="exam-alloc-summary">合计预计抽取 0 题</div>
+        </div>
+
+        <div class="exam-param-grid">
+          <div class="exam-param-item">
+            <label for="examDurationInput">考试限时（分钟，0 为不限时）</label>
+            <input type="number" id="examDurationInput" class="field-input" min="0" max="300" value="90" />
+          </div>
+          <div class="exam-param-item">
+            <label for="examPassScoreInput">及格分数线（百分制）</label>
+            <input type="number" id="examPassScoreInput" class="field-input" min="1" max="100" value="80" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" data-close-modal="examConfigModal" type="button">取消</button>
+        <button class="btn btn-primary" id="btnStartExamConfirm" type="button">立即开始模拟考试</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       模态框 3：模拟考试成绩深度分析报告
+       ======================================================================== -->
+  <div id="examReportModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="examReportTitle">
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <span id="examReportTitle">🏆 模拟考试成绩分析报告</span>
+        <button class="modal-close" data-close-modal="examReportModal" type="button" aria-label="关闭报告">✕</button>
+      </div>
+      <div class="modal-body" id="examReportBody"></div>
+      <div class="modal-footer">
+        <button class="btn" id="btnReviewExamWrong" type="button">仅复盘本次错题</button>
+        <button class="btn btn-primary" data-close-modal="examReportModal" type="button">逐题查看解析</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       模态框 4：企业级自定义异步确认弹窗（完全替代原生 window.confirm）
+       ======================================================================== -->
+  <div id="confirmModal" class="modal-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <span id="confirmModalTitle">操作确认</span>
+        <button class="modal-close" id="btnConfirmCloseX" type="button" aria-label="取消">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalMessage" style="font-size: 14px; color: var(--text-secondary); line-height: 1.65;"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btnConfirmCancel" type="button">取消</button>
+        <button class="btn btn-primary" id="btnConfirmOk" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       模态框 5：键盘快捷键速查表
+       ======================================================================== -->
+  <div id="shortcutsModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="shortcutsModalTitle">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <span id="shortcutsModalTitle">⌨️ 键盘快捷键一览</span>
+        <button class="modal-close" data-close-modal="shortcutsModal" type="button" aria-label="关闭快捷键说明">✕</button>
+      </div>
+      <div class="modal-body">
+        <table class="report-table">
+          <tbody>
+            <tr><td><kbd>A</kbd> ~ <kbd>F</kbd> 或 <kbd>1</kbd> ~ <kbd>6</kbd></td><td>选择对应选项</td></tr>
+            <tr><td><kbd>Y</kbd> / <kbd>N</kbd></td><td>判断题快速选「正确」/「错误」</td></tr>
+            <tr><td><kbd>Enter</kbd></td><td>多选题确认提交答案</td></tr>
+            <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>切换上一题 / 下一题</td></tr>
+            <tr><td><kbd>B</kbd></td><td>一键切换「做题模式」/「背题模式」（当前题不变）</td></tr>
+            <tr><td><kbd>S</kbd></td><td>收藏 / 取消收藏当前题目</td></tr>
+            <tr><td><kbd>M</kbd></td><td>打开本题个人笔记编辑器</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>关闭当前弹窗或侧边抽屉</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" data-close-modal="shortcutsModal" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       内嵌题库与锁定状态占位脚本（非模块脚本，Vite 构建时会原样保留；
+       当执行「打包带题库独立HTML」时，会自动向此处写入题库数组并将锁定标志置为 true）
+       ======================================================================== -->
+  <script id="embedded-data-script">
+    window.__EMBEDDED_QUESTIONS__ = null;
+    window.__EMBEDDED_LOCKED__ = false;
+  </script>
+
+  <!-- TypeScript 应用主入口 -->
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
+
